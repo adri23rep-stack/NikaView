@@ -32,6 +32,47 @@ static BOOL TPCovers(NSString *path) {
     return NO;
 }
 
+static BOOL TPIsProtectedRoot(NSString *path) {
+    return [@[@"/private/var/mobile/Containers", @"/private/var/mobile/Media",
+              @"/private/var/mobile/Library", @"/private/var/containers/Data/System",
+              @"/private/var/containers/Shared/SystemGroup"] containsObject:path];
+}
+
+// Reject symlinks in the path *within* its sandbox-accessible root.
+// The final component may be missing for a new file or folder.
+static BOOL TPNoLinkedComponents(NSString *path, BOOL mayCreate) {
+    NSString *root = nil;
+    for (NSString *candidate in @[@"/private/var/mobile/Containers",
+        @"/private/var/mobile/Media", @"/private/var/mobile/Library",
+        @"/private/var/containers/Data/System",
+        @"/private/var/containers/Shared/SystemGroup"]) {
+        if ([path isEqualToString:candidate] ||
+            [path hasPrefix:[candidate stringByAppendingString:@"/"]]) {
+            if (!root || candidate.length > root.length) root = candidate;
+        }
+    }
+    if (!root) return NO;
+    NSString *current = root;
+    struct stat st = {0};
+    if (lstat(current.fileSystemRepresentation, &st) != 0 || S_ISLNK(st.st_mode))
+        return NO;
+    NSString *suffix = [path substringFromIndex:root.length];
+    NSArray<NSString *> *parts = [suffix componentsSeparatedByString:@"/"];
+    NSUInteger index = 0;
+    for (NSString *part in parts) {
+        if (!part.length) continue;
+        index++;
+        if ([part isEqualToString:@"."] || [part isEqualToString:@".."]) return NO;
+        current = [current stringByAppendingPathComponent:part];
+        if (lstat(current.fileSystemRepresentation, &st) != 0) {
+            BOOL isLast = index == parts.count - 1 || [current isEqualToString:path];
+            return mayCreate && isLast && errno == ENOENT;
+        }
+        if (S_ISLNK(st.st_mode)) return NO;
+    }
+    return YES;
+}
+
 static NSDictionary *TPErr(NSString *reason) {
     return @{ @"ok": @NO, @"error": reason ?: @"Acceso no disponible" };
 }
@@ -338,6 +379,7 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
         NSError *error = nil;
         NSString *backup = [self backupPathFor:path error:&error];
         if (!backup) return TPError(error);
+        if (!TPNoLinkedComponents(path, NO)) return TPErr(@"Ruta enlazada: no se guardó el cambio.");
         if (![data writeToFile:path options:NSDataWritingAtomic error:&error])
             return TPError(error);
         return @{ @"ok": @YES, @"backup": backup };
@@ -350,6 +392,7 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
         if (!TPCovers(path) || !TPNoLinks(path)) return TPErr(@"Ruta no admitida.");
         NSDictionary *g = [self grant:path.stringByDeletingLastPathComponent];
         if (![g[@"ok"] boolValue]) return g;
+        if (!TPNoLinkedComponents(path, YES)) return TPErr(@"Carpeta con ruta enlazada o inválida.");
         NSError *error = nil;
         if (![NSFileManager.defaultManager createDirectoryAtPath:path withIntermediateDirectories:NO attributes:nil error:&error])
             return TPError(error);
@@ -362,10 +405,7 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
     @synchronized(self) {
         if (!TPCovers(path) || !TPNoLinks(path) || !TPNoLinks(path.stringByDeletingLastPathComponent))
             return TPErr(@"Ruta no admitida o enlace simbólico.");
-        // Never delete one of the supported base directories.
-        if ([path isEqualToString:@"/private/var/mobile/Containers"] ||
-            [path isEqualToString:@"/private/var/mobile/Media"] ||
-            [path isEqualToString:@"/private/var/mobile/Library"])
+        if (TPIsProtectedRoot(path))
             return TPErr(@"No se puede borrar una carpeta raíz.");
         NSDictionary *g = [self grant:path.stringByDeletingLastPathComponent];
         if (![g[@"ok"] boolValue]) return g;
@@ -374,6 +414,7 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
         NSError *error = nil;
         NSString *backup = [self backupPathFor:path error:&error];
         if (!backup) return TPError(error);
+        if (!TPNoLinkedComponents(path, NO)) return TPErr(@"Ruta enlazada: no se eliminó nada.");
         if (![NSFileManager.defaultManager removeItemAtPath:path error:&error]) return TPError(error);
         return @{ @"ok": @YES, @"backup": backup };
     }
@@ -385,10 +426,14 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
         return TPErr(@"Nombre inválido.");
     NSString *destination = [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:name];
     @synchronized(self) {
-        if (!TPCovers(path) || !TPCovers(destination) || !TPNoLinks(path)) return TPErr(@"Ruta no admitida.");
+        if (!TPCovers(path) || !TPCovers(destination) ||
+            TPIsProtectedRoot(path) || !TPNoLinks(path))
+            return TPErr(@"Ruta no admitida.");
         NSDictionary *g = [self grant:path.stringByDeletingLastPathComponent];
         if (![g[@"ok"] boolValue]) return g;
         if ([NSFileManager.defaultManager fileExistsAtPath:destination]) return TPErr(@"Ya existe un archivo con ese nombre.");
+        if (!TPNoLinkedComponents(path, NO) || !TPNoLinkedComponents(destination, YES))
+            return TPErr(@"No se renombró: ruta enlazada o inválida.");
         NSError *error = nil;
         if (![NSFileManager.defaultManager moveItemAtPath:path toPath:destination error:&error]) return TPError(error);
         return @{ @"ok": @YES, @"path": destination };
@@ -404,6 +449,8 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
         NSDictionary *writeGrant = [self grant:dst.stringByDeletingLastPathComponent];
         if (![writeGrant[@"ok"] boolValue]) return writeGrant;
         if ([NSFileManager.defaultManager fileExistsAtPath:dst]) return TPErr(@"El destino ya existe.");
+        if (!TPNoLinkedComponents(src, NO) || !TPNoLinkedComponents(dst, YES))
+            return TPErr(@"No se copió: ruta enlazada o inválida.");
         NSError *error = nil;
         if (![NSFileManager.defaultManager copyItemAtPath:src toPath:dst error:&error]) return TPError(error);
         return @{ @"ok": @YES, @"path": dst };
@@ -421,6 +468,8 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
         if (![grant[@"ok"] boolValue]) return grant;
         if ([NSFileManager.defaultManager fileExistsAtPath:dst])
             return TPErr(@"El archivo ya existe. No se sobrescribió.");
+        if (!TPNoLinkedComponents(dst, YES))
+            return TPErr(@"No se importó: ruta enlazada o inválida.");
         NSError *error = nil;
         BOOL copied = [NSFileManager.defaultManager copyItemAtURL:sourceURL
                                 toURL:[NSURL fileURLWithPath:dst] error:&error];
@@ -435,10 +484,7 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
         if (!TPCovers(src) || !TPCovers(dst) || !TPNoLinks(src) ||
             [dst isEqualToString:src] || [dst hasPrefix:[src stringByAppendingString:@"/"]])
             return TPErr(@"Rutas incompatibles para mover.");
-        NSArray *protected = @[@"/private/var/mobile/Containers", @"/private/var/mobile/Media",
-                               @"/private/var/mobile/Library", @"/private/var/containers/Data/System",
-                               @"/private/var/containers/Shared/SystemGroup"];
-        if ([protected containsObject:src])
+        if (TPIsProtectedRoot(src))
             return TPErr(@"No se permite mover una raíz del explorador.");
         NSDictionary *srcGrant = [self grant:src];
         if (![srcGrant[@"ok"] boolValue]) return srcGrant;
@@ -446,6 +492,8 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
         if (![dstGrant[@"ok"] boolValue]) return dstGrant;
         if ([NSFileManager.defaultManager fileExistsAtPath:dst])
             return TPErr(@"El destino ya existe, no se sobrescribió.");
+        if (!TPNoLinkedComponents(src, NO) || !TPNoLinkedComponents(dst, YES))
+            return TPErr(@"No se movió: ruta enlazada o inválida.");
         NSError *error = nil;
         if (![NSFileManager.defaultManager moveItemAtPath:src toPath:dst error:&error])
             return TPError(error);
