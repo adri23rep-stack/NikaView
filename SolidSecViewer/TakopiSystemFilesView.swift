@@ -687,10 +687,10 @@ struct TakopiSystemFilesView: View {
             }.value
             operationRunning = false
             if response["ok"] as? Bool == true {
+                load()
                 if let backup = response["backup"] as? String {
                     backupNotice = "Respaldo anterior: " + backup
                 }
-                load()
             } else {
                 notice = response["error"] as? String ?? "No se pudo modificar el archivo."
             }
