@@ -26,6 +26,26 @@ Keychain y otras rutas sigue restringido.
   que cubre el PoC; en iOS 27 puede requerir un FileProvider carrier válido.
 - Si se niega el acceso, mostrar un error explícito, no una carpeta vacía.
 
+## Explorador: funciones tipo WQ Files
+
+La pantalla **Inicio → Explorar archivos del sistema** incluye herramientas de gestión
+inspiradas en WQ Files, integradas en la interfaz nativa de Takopi:
+
+- Búsqueda por nombre **dentro de la carpeta abierta** (todavía no recursiva).
+- Ordenamiento por nombre, fecha de modificación y tamaño; favoritos y recientes.
+- **Información** de archivo o carpeta: tamaño, fechas, propietario, grupo, permisos e inodo.
+- Vista hexadecimal **de solo lectura**, en páginas de 256 bytes, con offset decimal o hexadecimal.
+  El parser `WQHexParseOffset` procede de `kolbicz/WQFiles/WQHexViewerHelpers.h` (GPL-3.0).
+- Copiar, duplicar y mover sin sobrescribir elementos existentes; navegar a una ruta
+  admitida. Se conserva el editor de texto, el historial de respaldos y la exportación.
+- Créditos discretos bajo **Acceso avanzado → Créditos y licencias**.
+
+El visor hexadecimal es de solo lectura; **no** se han portado aún el editor de plists,
+el editor SQL, el gestor completo de apps, el limpiador de caché, el servidor Wi-Fi ni
+los archivos ZIP de WQ Files. Tampoco se ha verificado el acceso real en iOS 27.
+No interpretar las nuevas opciones como permisos adicionales; todos los archivos
+pasan por los controles de acceso ya existentes en Takopi.
+
 ## Pendiente para darlo por listo
 1. Compilar el proyecto iOS y corregir warnings/errores.
 2. Probar en un dispositivo secundario con la firma real.
