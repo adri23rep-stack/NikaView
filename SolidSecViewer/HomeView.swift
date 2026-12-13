@@ -230,7 +230,7 @@ struct HomeView: View {
             }
         }
         .sheet(isPresented: $showAccessibleSystem) {
-            TakopiReadOnlySystemBrowser()
+            TakopiSystemFilesView()
         }
         .onAppear {
             recentFolders = NikaidoRecents.all
@@ -546,9 +546,9 @@ struct HomeView: View {
                         .font(.system(size: 23))
                         .frame(width: 36)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Explorar rutas del sistema")
+                        Text("Explorar archivos del sistema")
                             .font(.subheadline.weight(.semibold))
-                        Text("Solo lectura · muestra los accesos reales disponibles")
+                        Text("Leer y modificar según los permisos disponibles")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1447,130 +1447,5 @@ private extension View {
         delay: Double
     ) -> some View {
         modifier(NikaidoHomeEntrance(visible: visible, enabled: enabled, delay: delay))
-    }
-}
-
-
-// MARK: - Exploración de rutas disponibles (sin modificar archivos)
-//
-// No toma permisos por sorpresa ni cambia la seguridad de iOS. Permite
-// observar qué directorios son listables en el entorno actual y distingue
-// una carpeta vacía de una carpeta bloqueada. Nunca sigue enlaces simbólicos.
-// La integración de WQFiles requerirá un backend independiente y revisión GPL.
-private struct TakopiReadOnlySystemBrowser: View {
-    private struct Entry: Identifiable, Sendable {
-        let url: URL
-        let isDirectory: Bool
-        var id: String { url.path }
-    }
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var directory = URL(fileURLWithPath: "/", isDirectory: true)
-    @State private var history: [URL] = []
-    @State private var entries: [Entry] = []
-    @State private var notice: String?
-    @State private var truncated = false
-    @State private var busy = false
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Text(directory.path)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                    Text("Solo lectura. Si una ruta está bloqueada, iOS no concedió acceso; no se muestra como vacía.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                if !history.isEmpty {
-                    Button {
-                        directory = history.removeLast()
-                    } label: {
-                        Label("Carpeta anterior", systemImage: "arrow.uturn.backward")
-                    }
-                }
-                if busy {
-                    ProgressView("Leyendo carpetas…")
-                }
-                if let notice {
-                    Text(notice)
-                        .font(.footnote)
-                        .foregroundStyle(.orange)
-                }
-                if truncated {
-                    Text("Se muestran las primeras 500 entradas.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(entries) { entry in
-                    if entry.isDirectory {
-                        Button {
-                            history.append(directory)
-                            directory = entry.url
-                        } label: {
-                            Label(entry.url.lastPathComponent, systemImage: "folder")
-                                .foregroundStyle(.primary)
-                        }
-                    } else {
-                        Label(entry.url.lastPathComponent, systemImage: "doc")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .navigationTitle("Sistema · lectura")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Cerrar") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Inicio", systemImage: "house") {
-                        history.removeAll()
-                        directory = URL(fileURLWithPath: "/", isDirectory: true)
-                    }
-                }
-            }
-            .task(id: directory) {
-                await reload()
-            }
-        }
-    }
-
-    @MainActor
-    private func reload() async {
-        busy = true
-        notice = nil
-        entries = []
-        truncated = false
-
-        let url = directory
-        let result = await Task.detached(priority: .utility) { () -> ([Entry], Bool, String?) in
-            do {
-                let children = try FileManager.default.contentsOfDirectory(
-                    at: url,
-                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                    options: []
-                )
-                let filtered = children.filter { child in
-                    let values = try? child.resourceValues(forKeys: [.isSymbolicLinkKey])
-                    return values?.isSymbolicLink != true
-                }
-                let list = filtered.sorted { lhs, rhs in
-                    lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
-                }.prefix(500).map { child in
-                    let props = try? child.resourceValues(forKeys: [.isDirectoryKey])
-                    return Entry(url: child, isDirectory: props?.isDirectory == true)
-                }
-                return (list, filtered.count > 500, nil)
-            } catch {
-                return ([], false, "Sin acceso: \(error.localizedDescription)")
-            }
-        }.value
-        guard !Task.isCancelled, directory == url else { return }
-        entries = result.0
-        truncated = result.1
-        notice = result.2
-        busy = false
     }
 }
