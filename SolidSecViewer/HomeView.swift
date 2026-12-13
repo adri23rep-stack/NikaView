@@ -110,9 +110,9 @@ enum HomeTourSource: String, Identifiable {
     var intro: String {
         switch self {
         case .iCloud:
-            return "Takopi Explorer solo puede abrir las carpetas que tú elijas. Te guiamos en tres pasos."
+            return "Conecta una carpeta de iCloud Drive una sola vez. Takopi recordará el acceso mientras iOS mantenga el permiso."
         case .iPhone:
-            return "Solo se pueden añadir carpetas que tú elijas en Archivos. Las del sistema y las de otras apps no están permitidas."
+            return "Tus archivos de Takopi se abren directamente. Para otras carpetas, iOS puede pedir que las elijas una vez y recordar el acceso."
         }
     }
 
@@ -194,6 +194,7 @@ struct HomeView: View {
     }
     @State private var tourSource: HomeTourSource?
     @State private var showAllFolders = false
+    @State private var showAccessibleSystem = false
     @StateObject private var savedFavorites = ExplorerFavoritesStore()
     @State private var recentFolders: [NikaidoRecentFolder] = []
 
@@ -228,6 +229,9 @@ struct HomeView: View {
                 onOpenExplorer(kind)
             }
         }
+        .sheet(isPresented: $showAccessibleSystem) {
+            TakopiReadOnlySystemBrowser()
+        }
         .onAppear {
             recentFolders = NikaidoRecents.all
             showHomeContent = false
@@ -254,6 +258,39 @@ struct HomeView: View {
             logoOffset = 0
             showSettingsHint = false
             showHomeContent = false
+        }
+    }
+
+    // Stored security-scoped bookmarks are restored by SecurityScopedFolderStore.
+    // One tap now opens the existing authorized folder instead of asking again.
+    private var preferredCloudFolder: ExplorerStorageLocation? {
+        locations.locations.first { location in
+            if case .iCloud = location.source { return true }
+            return false
+        }
+    }
+
+    private var preferredIPhoneFolder: ExplorerStorageLocation? {
+        locations.locations.first { location in
+            if case .iPhone = location.source { return true }
+            return false
+        }
+    }
+
+    private func openStorage(_ source: HomeTourSource) {
+        switch source {
+        case .iCloud:
+            if let folder = preferredCloudFolder {
+                onOpenExplorer(.location(folder.id))
+            } else {
+                tourSource = .iCloud
+            }
+        case .iPhone:
+            if let folder = preferredIPhoneFolder {
+                onOpenExplorer(.location(folder.id))
+            } else {
+                onOpenExplorer(.files)
+            }
         }
     }
 
@@ -474,22 +511,56 @@ struct HomeView: View {
             HStack(spacing: 12) {
                 HomeStorageCard(
                     title: "iCloud",
-                    subtitle: "Añadir carpetas",
+                    subtitle: preferredCloudFolder == nil ? "Conectar una vez" : "Abrir carpeta guardada",
                     symbol: "icloud",
                     colors: HomeTourSource.iCloud.gradient
                 ) {
-                    tourSource = .iCloud
+                    openStorage(.iCloud)
+                }
+                .contextMenu {
+                    Button("Añadir otra carpeta de iCloud", systemImage: "folder.badge.plus") {
+                        tourSource = .iCloud
+                    }
                 }
 
                 HomeStorageCard(
                     title: "Almacenamiento local",
-                    subtitle: "Añadir carpetas",
+                    subtitle: preferredIPhoneFolder == nil ? "Takopi Files" : "Abrir carpeta guardada",
                     symbol: "applelogo",
                     colors: HomeTourSource.iPhone.gradient
                 ) {
-                    tourSource = .iPhone
+                    openStorage(.iPhone)
+                }
+                .contextMenu {
+                    Button("Añadir carpeta de este iPhone", systemImage: "folder.badge.plus") {
+                        tourSource = .iPhone
+                    }
                 }
             }
+
+            Button {
+                showAccessibleSystem = true
+            } label: {
+                HStack(spacing: 11) {
+                    Image(systemName: "externaldrive.badge.magnifyingglass")
+                        .font(.system(size: 23))
+                        .frame(width: 36)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Explorar rutas del sistema")
+                            .font(.subheadline.weight(.semibold))
+                        Text("Solo lectura · muestra los accesos reales disponibles")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .foregroundStyle(.secondary)
+                }
+                .padding(14)
+                .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 17))
+                .foregroundStyle(.primary)
+            }
+            .buttonStyle(.plain)
 
             filesCard
         }
@@ -1412,3 +1483,128 @@ private extension View {
     }
 }
 
+
+
+// MARK: - Exploración de rutas disponibles (sin modificar archivos)
+//
+// No toma permisos por sorpresa ni cambia la seguridad de iOS. Permite
+// observar qué directorios son listables en el entorno actual y distingue
+// una carpeta vacía de una carpeta bloqueada. Nunca sigue enlaces simbólicos.
+// La integración de WQFiles requerirá un backend independiente y revisión GPL.
+private struct TakopiReadOnlySystemBrowser: View {
+    private struct Entry: Identifiable, Sendable {
+        let url: URL
+        let isDirectory: Bool
+        var id: String { url.path }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var directory = URL(fileURLWithPath: "/", isDirectory: true)
+    @State private var history: [URL] = []
+    @State private var entries: [Entry] = []
+    @State private var notice: String?
+    @State private var truncated = false
+    @State private var busy = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text(directory.path)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                    Text("Solo lectura. Si una ruta está bloqueada, iOS no concedió acceso; no se muestra como vacía.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if !history.isEmpty {
+                    Button {
+                        directory = history.removeLast()
+                    } label: {
+                        Label("Carpeta anterior", systemImage: "arrow.uturn.backward")
+                    }
+                }
+                if busy {
+                    ProgressView("Leyendo carpetas…")
+                }
+                if let notice {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+                if truncated {
+                    Text("Se muestran las primeras 500 entradas.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(entries) { entry in
+                    if entry.isDirectory {
+                        Button {
+                            history.append(directory)
+                            directory = entry.url
+                        } label: {
+                            Label(entry.url.lastPathComponent, systemImage: "folder")
+                                .foregroundStyle(.primary)
+                        }
+                    } else {
+                        Label(entry.url.lastPathComponent, systemImage: "doc")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle("Sistema · lectura")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Cerrar") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Inicio", systemImage: "house") {
+                        history.removeAll()
+                        directory = URL(fileURLWithPath: "/", isDirectory: true)
+                    }
+                }
+            }
+            .task(id: directory) {
+                await reload()
+            }
+        }
+    }
+
+    @MainActor
+    private func reload() async {
+        busy = true
+        notice = nil
+        entries = []
+        truncated = false
+
+        let url = directory
+        let result = await Task.detached(priority: .utility) { () -> ([Entry], Bool, String?) in
+            do {
+                let children = try FileManager.default.contentsOfDirectory(
+                    at: url,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                    options: []
+                )
+                let filtered = children.filter { child in
+                    let values = try? child.resourceValues(forKeys: [.isSymbolicLinkKey])
+                    return values?.isSymbolicLink != true
+                }
+                let list = filtered.sorted { lhs, rhs in
+                    lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
+                }.prefix(500).map { child in
+                    let props = try? child.resourceValues(forKeys: [.isDirectoryKey])
+                    return Entry(url: child, isDirectory: props?.isDirectory == true)
+                }
+                return (list, filtered.count > 500, nil)
+            } catch {
+                return ([], false, "Sin acceso: \(error.localizedDescription)")
+            }
+        }.value
+        guard !Task.isCancelled, directory == url else { return }
+        entries = result.0
+        truncated = result.1
+        notice = result.2
+        busy = false
+    }
+}
