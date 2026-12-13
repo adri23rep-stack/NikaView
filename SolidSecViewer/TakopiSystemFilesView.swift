@@ -9,6 +9,8 @@ struct TakopiSystemFilesView: View {
         let name: String
         let isDirectory: Bool
         let isSymbolicLink: Bool
+        let size: Int64
+        let modified: TimeInterval
         var id: String { path }
     }
     private struct EditorTarget: Identifiable {
@@ -50,6 +52,18 @@ struct TakopiSystemFilesView: View {
     @State private var showSettings = false
     @State private var inputName = ""
     @State private var shareTarget: ShareTarget?
+    @State private var infoTarget: EditorTarget?
+    @State private var fileInfo: [(key: String, value: String)] = []
+    @State private var hexTarget: EditorTarget?
+    @State private var hexText = ""
+    @State private var hexOffset = "0x0"
+    @State private var hexPosition: UInt64 = 0
+    @State private var hexSize: UInt64 = 0
+    @State private var hexNotice: String?
+    @State private var searchText = ""
+    @State private var sortBy = 0
+    @AppStorage("Takopi.WQFiles.favorites") private var storedFavorites = "[]"
+    @AppStorage("Takopi.WQFiles.recents") private var storedRecents = "[]"
 
     private func isBase(_ folder: String) -> Bool {
         roots.contains { $0.path == folder }
@@ -59,6 +73,47 @@ struct TakopiSystemFilesView: View {
     }
     private var parent: String {
         (path as NSString).deletingLastPathComponent
+    }
+    private func decodePaths(_ json: String) -> [String] {
+        guard let data = json.data(using: .utf8),
+              let paths = try? JSONDecoder().decode([String].self, from: data)
+        else { return [] }
+        return paths.filter { pathWithinRoot($0) }
+    }
+    private func encodePaths(_ paths: [String]) -> String {
+        guard let data = try? JSONEncoder().encode(paths),
+              let result = String(data: data, encoding: .utf8) else { return "[]" }
+        return result
+    }
+    private var favorites: [String] { decodePaths(storedFavorites) }
+    private var recents: [String] { decodePaths(storedRecents) }
+    private func toggleFavorite(_ entryPath: String) {
+        var paths = favorites
+        if paths.contains(entryPath) { paths.removeAll { $0 == entryPath } }
+        else { paths.insert(entryPath, at: 0) }
+        storedFavorites = encodePaths(Array(paths.prefix(60)))
+    }
+    private func remember(_ entryPath: String) {
+        var paths = recents.filter { $0 != entryPath }
+        paths.insert(entryPath, at: 0)
+        storedRecents = encodePaths(Array(paths.prefix(30)))
+    }
+    private var visibleEntries: [Entry] {
+        let filtered = entries.filter {
+            searchText.isEmpty || $0.name.localizedCaseInsensitiveContains(searchText)
+        }
+        return filtered.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+            switch sortBy {
+            case 1: return lhs.modified == rhs.modified
+                ? lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                : lhs.modified > rhs.modified
+            case 2: return lhs.size == rhs.size
+                ? lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                : lhs.size > rhs.size
+            default: return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+        }
     }
 
     var body: some View {
@@ -128,14 +183,41 @@ struct TakopiSystemFilesView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                if !favorites.isEmpty {
+                    Section("Favoritos") {
+                        ForEach(Array(favorites.prefix(5)), id: \.self) { favorite in
+                            Button {
+                                path = favorite
+                            } label: {
+                                Label((favorite as NSString).lastPathComponent, systemImage: "star.fill")
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+                if !recents.isEmpty {
+                    Section("Recientes") {
+                        ForEach(Array(recents.prefix(4)), id: \.self) { recent in
+                            Button {
+                                path = recent
+                            } label: {
+                                Label((recent as NSString).lastPathComponent, systemImage: "clock")
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+
                 Section("Contenido") {
-                    ForEach(entries) { entry in
+                    ForEach(visibleEntries) { entry in
                         Button {
                             if entry.isSymbolicLink {
                                 notice = "No se siguen enlaces simbólicos."
                             } else if entry.isDirectory {
+                                remember(entry.path)
                                 path = entry.path
                             } else {
+                                remember(entry.path)
                                 openEditor(entry)
                             }
                         } label: {
@@ -160,6 +242,21 @@ struct TakopiSystemFilesView: View {
                             if !entry.isSymbolicLink {
                                 if !entry.isDirectory {
                                     Button("Editar texto", systemImage: "pencil") { openEditor(entry) }
+                                }
+                                Button(favorites.contains(entry.path) ? "Quitar favorito" : "Añadir a favoritos",
+                                       systemImage: favorites.contains(entry.path) ? "star.slash" : "star") {
+                                    toggleFavorite(entry.path)
+                                }
+                                Button("Información", systemImage: "info.circle") { showInfo(entry) }
+                                Button("Copiar ruta", systemImage: "doc.on.clipboard") {
+                                    UIPasteboard.general.string = entry.path
+                                }
+                                if !entry.isDirectory {
+                                    Button("Ver hexadecimal", systemImage: "number") { showHex(entry) }
+                                }
+                                Button("Duplicar", systemImage: "plus.square.on.square") {
+                                    let destination = entry.path + ".copy"
+                                    mutate { TakopiSandboxBridge.copy(fromPath: entry.path, toPath: destination) }
                                 }
                                 Button("Copiar", systemImage: "doc.on.doc") {
                                     selected = entry
@@ -195,6 +292,12 @@ struct TakopiSystemFilesView: View {
                     }
                     .disabled(loading || operationRunning)
                     Menu {
+                        Menu("Ordenar") {
+                            Button("Nombre", systemImage: sortBy == 0 ? "checkmark" : "textformat") { sortBy = 0 }
+                            Button("Modificados recientemente", systemImage: sortBy == 1 ? "checkmark" : "clock") { sortBy = 1 }
+                            Button("Mayor tamaño", systemImage: sortBy == 2 ? "checkmark" : "arrow.down") { sortBy = 2 }
+                        }
+                        Button("Favorito actual", systemImage: "star") { toggleFavorite(path) }
                         Button("Nueva carpeta", systemImage: "folder.badge.plus") {
                             inputName = ""
                             showNewFolder = true
@@ -207,7 +310,10 @@ struct TakopiSystemFilesView: View {
                     }
                 }
             }
+            .searchable(text: $searchText, prompt: "Buscar archivos de esta carpeta")
             .task(id: path) {
+                searchText = ""
+                remember(path)
                 load()
             }
             .alert("Nueva carpeta", isPresented: $showNewFolder) {
@@ -309,7 +415,9 @@ struct TakopiSystemFilesView: View {
                     guard let name = row["name"] as? String, let path = row["path"] as? String else { return nil }
                     return Entry(path: path, name: name,
                                  isDirectory: row["isDirectory"] as? Bool ?? false,
-                                 isSymbolicLink: row["isSymbolicLink"] as? Bool ?? false)
+                                 isSymbolicLink: row["isSymbolicLink"] as? Bool ?? false,
+                                 size: (row["size"] as? NSNumber)?.int64Value ?? 0,
+                                 modified: (row["modified"] as? NSNumber)?.doubleValue ?? 0)
                 }
                 method = data["method"] as? String ?? "disponible"
                 truncated = data["truncated"] as? Bool ?? false
