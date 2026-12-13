@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // WQFiles-compatible filesystem workspace inside Takopi Explorer.
 // Files are never changed by browsing: every mutation needs an explicit action.
@@ -50,6 +51,7 @@ struct TakopiSystemFilesView: View {
     @State private var showCopy = false
     @State private var showMove = false
     @State private var showGoToPath = false
+    @State private var showImport = false
     @State private var targetPath = ""
     @State private var showDelete = false
     @State private var showSettings = false
@@ -310,6 +312,9 @@ struct TakopiSystemFilesView: View {
                             targetPath = path
                             showGoToPath = true
                         }
+                        Button("Importar archivos", systemImage: "square.and.arrow.down") {
+                            showImport = true
+                        }
                         Button("Nueva carpeta", systemImage: "folder.badge.plus") {
                             inputName = ""
                             showNewFolder = true
@@ -320,6 +325,15 @@ struct TakopiSystemFilesView: View {
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
+                }
+            }
+            .fileImporter(isPresented: $showImport, allowedContentTypes: [.item],
+                          allowsMultipleSelection: true) { response in
+                switch response {
+                case .success(let urls):
+                    importPickedFiles(urls)
+                case .failure(let error):
+                    notice = error.localizedDescription
                 }
             }
             .searchable(text: $searchText, prompt: "Buscar archivos de esta carpeta")
@@ -521,6 +535,36 @@ struct TakopiSystemFilesView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private func importPickedFiles(_ urls: [URL]) {
+        let destinationFolder = path
+        operationRunning = true
+        Task {
+            var failures: [String] = []
+            var importedCount = 0
+            for url in urls {
+                let opened = url.startAccessingSecurityScopedResource()
+                let target = (destinationFolder as NSString).appendingPathComponent(url.lastPathComponent)
+                let outcome = await Task.detached(priority: .userInitiated) {
+                    TakopiSandboxBridge.copyImportedFile(from: url, toPath: target)
+                }.value
+                if opened { url.stopAccessingSecurityScopedResource() }
+                if outcome["ok"] as? Bool == true {
+                    importedCount += 1
+                } else {
+                    let reason = outcome["error"] as? String ?? "No se pudo importar."
+                    failures.append(url.lastPathComponent + ": " + reason)
+                }
+            }
+            operationRunning = false
+            load()
+            if !failures.isEmpty {
+                notice = failures.prefix(3).joined(separator: "\n")
+            } else if importedCount > 0 {
+                backupNotice = "Archivos importados: \(importedCount)"
             }
         }
     }
