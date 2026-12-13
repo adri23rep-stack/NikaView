@@ -242,6 +242,77 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
     }
 }
 
+// WQFiles-inspired, read-only plist inspection. Bounded to 2 MB and 400 rows.
++ (NSDictionary *)readPlistAtPath:(NSString *)raw {
+    NSString *path = TPPath(raw);
+    @synchronized(self) {
+        if (!TPNoLinks(path)) return TPErr(@"No se siguen enlaces simbólicos.");
+        NSDictionary *granted = [self grant:path];
+        if (![granted[@"ok"] boolValue]) return granted;
+        NSError *error = nil;
+        NSDictionary *attr = [NSFileManager.defaultManager attributesOfItemAtPath:path error:&error];
+        if (!attr) return TPError(error);
+        if ([attr[NSFileSize] unsignedLongLongValue] > 2 * 1024 * 1024)
+            return TPErr(@"El inspector está limitado a archivos plist de hasta 2 MB.");
+        NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&error];
+        if (!data) return TPError(error);
+        NSPropertyListFormat format = NSPropertyListXMLFormat_v1_0;
+        id root = [NSPropertyListSerialization propertyListWithData:data
+                options:NSPropertyListImmutable format:&format error:&error];
+        if (!root) return TPError(error);
+        NSMutableArray *rows = [NSMutableArray new];
+        NSMutableArray<NSDictionary *> *stack = [NSMutableArray new];
+        [stack addObject:@{ @"name": path.lastPathComponent,
+                            @"value": root, @"depth": @0 }];
+        BOOL truncated = NO;
+        while (stack.count > 0) {
+            NSDictionary *next = stack.lastObject;
+            [stack removeLastObject];
+            id value = next[@"value"];
+            NSUInteger depth = [next[@"depth"] unsignedIntegerValue];
+            NSString *key = next[@"name"];
+            BOOL dictionary = [value isKindOfClass:NSDictionary.class];
+            BOOL array = [value isKindOfClass:NSArray.class];
+            NSString *kind = dictionary ? @"Diccionario" : array ? @"Lista" :
+                             [value isKindOfClass:NSString.class] ? @"Texto" :
+                             [value isKindOfClass:NSDate.class] ? @"Fecha" :
+                             [value isKindOfClass:NSData.class] ? @"Datos" :
+                             [value isKindOfClass:NSNumber.class] ? @"Número" : @"Otro";
+            NSString *description = @"";
+            if (dictionary) description = [NSString stringWithFormat:@"%lu claves", (unsigned long)[value count]];
+            else if (array) description = [NSString stringWithFormat:@"%lu elementos", (unsigned long)[value count]];
+            else if ([value isKindOfClass:NSData.class]) description = [NSString stringWithFormat:@"%lu bytes", (unsigned long)[value length]];
+            else if ([value isKindOfClass:NSString.class]) description = value;
+            else description = [value description] ?: @"";
+            if (description.length > 300) description = [[description substringToIndex:300] stringByAppendingString:@"…"];
+            [rows addObject:@{ @"name": key ?: @"", @"type": kind,
+                               @"description": description, @"depth": @(depth) }];
+            if (rows.count >= 400) { truncated = stack.count > 0 || dictionary || array; break; }
+            if (depth >= 10) continue;
+            if (dictionary) {
+                NSArray *keys = [[(NSDictionary *)value allKeys] sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+                    return [[a description] localizedStandardCompare:[b description]];
+                }];
+                for (id subkey in keys.reverseObjectEnumerator)
+                    [stack addObject:@{ @"name": [subkey description],
+                                        @"value": [(NSDictionary *)value objectForKey:subkey],
+                                        @"depth": @(depth + 1) }];
+            } else if (array) {
+                NSArray *values = (NSArray *)value;
+                for (NSInteger index = values.count - 1; index >= 0; index--)
+                    [stack addObject:@{ @"name": [NSString stringWithFormat:@"[%ld]", (long)index],
+                                        @"value": values[(NSUInteger)index],
+                                        @"depth": @(depth + 1) }];
+            }
+        }
+        NSString *formatName = format == NSPropertyListBinaryFormat_v1_0 ? @"Binario" :
+                               format == NSPropertyListXMLFormat_v1_0 ? @"XML" : @"OpenStep";
+        return @{ @"ok": @YES, @"rows": rows,
+                  @"format": formatName, @"truncated": @(truncated),
+                  @"method": granted[@"method"] ?: @"iOS" };
+    }
+}
+
 + (NSString *)backupPathFor:(NSString *)path error:(NSError **)error {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *dir = [docs stringByAppendingPathComponent:@"TakopiSystemBackups"];
