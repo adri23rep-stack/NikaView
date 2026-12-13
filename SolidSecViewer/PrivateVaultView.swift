@@ -49,6 +49,16 @@ struct PrivateVaultView: View {
     @State private var showBatchMovePicker = false
     @State private var showBatchDeleteConfirmation = false
     @State private var showImporter = false
+    @State private var showBackupImportPicker = false
+    @State private var showBackupExportPicker = false
+    @State private var showZIPBackupConfirmation = false
+    @State private var pcBridgeOperation: TakopiPCBridgeView.Operation?
+    @State private var backupExportURL: URL?
+    @State private var pendingBackupImportURL: URL?
+    @State private var showBackupRestorePrompt = false
+    @State private var backupRestorePassword = ""
+    @State private var backupBusy = false
+    @State private var backupNotice: String?
     @State private var showPhotoPicker = false
     @State private var offerDeletePhotos = false
     @StateObject private var photoImport = NikaidoPhotoImportCoordinator()
@@ -114,6 +124,73 @@ struct PrivateVaultView: View {
                     )
                 }
             }
+        }
+        .confirmationDialog(
+            "Exportación cifrada de Takopi Vault",
+            isPresented: $showZIPBackupConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Enviar directo a Windows (recomendado)") {
+                pcBridgeOperation = .backup
+            }
+            Button("Crear ZIP dentro del iPhone") {
+                exportVaultBackup()
+            }
+            Button("Cancelar", role: .cancel) {}
+        } message: {
+            Text("El ZIP de Archivos/iCloud necesita espacio temporal extra y puede requerir hasta dos copias. Para respaldar una bóveda grande en la PC sin duplicarla aquí, usa la transferencia directa.")
+        }
+        .sheet(item: $pcBridgeOperation) { operation in
+            TakopiPCBridgeView(operation: operation).environmentObject(vault)
+        }
+        .sheet(isPresented: $showBackupImportPicker, onDismiss: {
+            if pendingBackupImportURL != nil { showBackupRestorePrompt = true }
+        }) {
+            TakopiVaultBackupImportPicker(
+                onPick: { url in
+                    pendingBackupImportURL = url
+                    showBackupImportPicker = false
+                },
+                onCancel: { showBackupImportPicker = false }
+            )
+        }
+        .sheet(isPresented: $showBackupExportPicker, onDismiss: {
+            TakopiVaultBackup.removeTemporaryBackup(backupExportURL)
+            backupExportURL = nil
+        }) {
+            if let backupExportURL {
+                TakopiVaultBackupExportPicker(archiveURL: backupExportURL) {
+                    showBackupExportPicker = false
+                }
+            }
+        }
+        .alert(
+            "Importar respaldo cifrado",
+            isPresented: $showBackupRestorePrompt
+        ) {
+            SecureField("Contraseña del respaldo", text: $backupRestorePassword)
+                .textContentType(.password)
+            Button(
+                vault.hasVault ? "Reemplazar bóveda actual" : "Restaurar bóveda",
+                role: vault.hasVault ? .destructive : nil
+            ) {
+                restoreVaultBackup()
+            }
+            Button("Cancelar", role: .cancel) {
+                releaseImportedBackup()
+            }
+        } message: {
+            Text(vault.hasVault
+                ? "La copia sustituirá TODA la bóveda actual. Valida primero su contraseña e integridad; después se guardará la bóveda nueva. No borres tu respaldo original."
+                : "Se verificará la contraseña e integridad antes de restaurar la bóveda y sus archivos cifrados.")
+        }
+        .alert("Respaldo de Takopi Vault", isPresented: Binding(
+            get: { backupNotice != nil },
+            set: { if !$0 { backupNotice = nil } }
+        )) {
+            Button("Entendido", role: .cancel) { backupNotice = nil }
+        } message: {
+            Text(backupNotice ?? "")
         }
         .sheet(isPresented: $showPhotoPicker) {
             NikaidoPhotoPicker { picked, warning in
@@ -243,6 +320,7 @@ struct PrivateVaultView: View {
             selectedSecFolder = nil
             password = ""
             confirmPassword = ""
+            backupRestorePassword = ""
             newFolderName = ""
             showImporter = false
             showNewFolder = false
@@ -593,6 +671,25 @@ struct PrivateVaultView: View {
                     unlockOptions
                 }
 
+                Button {
+                    showBackupImportPicker = true
+                } label: {
+                    Label("Restaurar copia cifrada desde Archivos",
+                          systemImage: "externaldrive.badge.plus")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .disabled(backupBusy)
+
+                Button {
+                    pcBridgeOperation = .restore
+                } label: {
+                    Label("Restaurar Vault desde Windows", systemImage: "desktopcomputer")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .disabled(backupBusy || vault.isBusy)
+
                 if passwordPanelVisible {
                     passwordPanel
                 }
@@ -809,11 +906,12 @@ struct PrivateVaultView: View {
         .overlay {
             PrivateVaultDragPreview(drag: vaultDrag, pointer: vaultDrag.pointer)
         }
+        // Keep Liquid Glass as a fixed bottom dock, never in the top header.
         .safeAreaInset(edge: .bottom, spacing: 0) {
             browserActions
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
-                .padding(.bottom, 8)
+                .padding(.bottom, 12)
         }
         .searchable(
             text: $vaultSearch,
@@ -966,6 +1064,50 @@ struct PrivateVaultView: View {
     }
 
     // Floating Liquid Glass actions stay reachable at the bottom of the vault.
+    /// The backup contains only ciphertext; the user chooses local or iCloud.
+    private func exportVaultBackup() {
+        guard !backupBusy else { return }
+        backupBusy = true
+        Task {
+            defer { backupBusy = false }
+            do {
+                backupExportURL = try await vault.exportEncryptedBackup()
+                showBackupExportPicker = true
+            } catch {
+                backupNotice = error.localizedDescription
+            }
+        }
+    }
+
+    private func releaseImportedBackup() {
+        if let url = pendingBackupImportURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+        pendingBackupImportURL = nil
+        backupRestorePassword = ""
+    }
+
+    private func restoreVaultBackup() {
+        guard let url = pendingBackupImportURL, !backupBusy else { return }
+        let secret = backupRestorePassword
+        backupRestorePassword = ""
+        backupBusy = true
+        Task {
+            defer {
+                backupBusy = false
+                releaseImportedBackup()
+            }
+            do {
+                try await vault.importEncryptedBackup(from: url, password: secret)
+                unlockMethod = .password
+                currentFolderID = nil
+                backupNotice = "Se restauró la bóveda cifrada. Desbloquéala con la contraseña del respaldo. Face ID debe configurarse otra vez en este dispositivo."
+            } catch {
+                backupNotice = "No se importó la copia: " + error.localizedDescription
+            }
+        }
+    }
+
     private var browserActions: some View {
         HStack(spacing: 2) {
             Button {
@@ -1026,6 +1168,33 @@ struct PrivateVaultView: View {
             .accessibilityHint("Elige entre archivos, fotos y videos del carrete")
 
             Menu {
+                Section("Respaldo cifrado") {
+                    Button {
+                        pcBridgeOperation = .backup
+                    } label: {
+                        Label("Respaldo directo a Windows (sin ZIP)", systemImage: "desktopcomputer")
+                    }
+                    .disabled(backupBusy || vault.isBusy)
+                    Button {
+                        pcBridgeOperation = .restore
+                    } label: {
+                        Label("Restaurar desde Windows", systemImage: "externaldrive.badge.plus")
+                    }
+                    .disabled(backupBusy || vault.isBusy)
+                    Button {
+                        showZIPBackupConfirmation = true
+                    } label: {
+                        Label("Exportar ZIP a Archivos (requiere espacio)", systemImage: "externaldrive.badge.plus")
+                    }
+                    .disabled(backupBusy || vault.isBusy)
+                    Button {
+                        showBackupImportPicker = true
+                    } label: {
+                        Label("Importar copia completa cifrada", systemImage: "square.and.arrow.down")
+                    }
+                    .disabled(backupBusy || vault.isBusy)
+                }
+
                 Button {
                     vault.refreshOperationalStatus()
                     showDiagnostics = true

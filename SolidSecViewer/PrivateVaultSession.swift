@@ -61,6 +61,7 @@ enum PrivateVaultError: Error, LocalizedError {
     case unsupportedVersion
     case entryNotFound
     case notAFile
+    case notEnoughSpaceForExport
     case metadataCorrupt
     case indexMissing
     case indexInvalid
@@ -84,6 +85,8 @@ enum PrivateVaultError: Error, LocalizedError {
             return "No se encontró el elemento."
         case .notAFile:
             return "El elemento no es un archivo."
+        case .notEnoughSpaceForExport:
+            return "No hay espacio suficiente para exportar este archivo. La exportación descifrada necesita una copia temporal adicional en el iPhone."
         case .metadataCorrupt:
             return "La metadata de la bóveda está dañada y no hay una copia de respaldo válida."
         case .indexMissing:
@@ -147,6 +150,232 @@ final class PrivateVaultSession: ObservableObject {
     init() {
         Self.cleanupStaleTemporaryPlaintext()
         hasVault = Self.hasExistingVaultArtifacts()
+        // A previous iOS termination may have left a huge unfinished ZIP.
+        // Delete stale exports off the main thread so startup remains responsive.
+        let staleCutoff = Date().addingTimeInterval(-60)
+        Task.detached(priority: .utility) {
+            TakopiVaultBackup.cleanupStaleTemporaryBackups(olderThan: staleCutoff)
+        }
+    }
+
+    /// La copia contiene solamente ciphertext y metadata de desbloqueo.
+    /// El ZIP se construye en disco por fragmentos: nunca carga blobs enormes.
+    func exportEncryptedBackup() async throws -> URL {
+        guard isUnlocked else { throw PrivateVaultError.locked }
+        guard !isBusy, !LANTransferActivity.shared.isActive else {
+            throw TakopiVaultBackup.BackupError.vaultChanged
+        }
+        isBusy = true
+        defer { isBusy = false }
+        let expectedGeneration = generation
+        let result = try await Task.detached(priority: .utility) {
+            try TakopiVaultBackup.create(from: Self.vaultRootURL)
+        }.value
+        guard isUnlocked, expectedGeneration == generation else {
+            TakopiVaultBackup.removeTemporaryBackup(result)
+            throw PrivateVaultError.locked
+        }
+        return result
+    }
+
+    /// Valida la contraseña del ARCHIVO antes de reemplazar ningún dato.
+    /// Si existe bóveda actual, mueve la carpeta a un rollback temporal y
+    /// recupera esa carpeta si falla la publicación del respaldo.
+    func importEncryptedBackup(from archiveURL: URL, password: String) async throws {
+        guard !password.isEmpty else { throw PrivateVaultError.wrongPassword }
+        guard !isBusy, !LANTransferActivity.shared.isActive else {
+            throw TakopiVaultBackup.BackupError.vaultChanged
+        }
+
+        isBusy = true
+        let previousGeneration = generation
+        let staged: URL
+        do {
+            staged = try await Task.detached(priority: .userInitiated) {
+                let scope = archiveURL.startAccessingSecurityScopedResource()
+                defer { if scope { archiveURL.stopAccessingSecurityScopedResource() } }
+                let stage = try TakopiVaultBackup.stage(archiveURL, nextTo: Self.vaultRootURL)
+                do {
+                    try Self.authenticateEncryptedBackup(at: stage, password: password)
+                } catch {
+                    try? FileManager.default.removeItem(at: stage)
+                    throw error
+                }
+                return stage
+            }.value
+        } catch {
+            isBusy = false
+            throw error
+        }
+
+        try publishStagedEncryptedBackup(staged, previousGeneration: previousGeneration)
+    }
+
+    /// Isolate directory/metadata failures without opening encrypted file contents.
+    func diagnosePCBackupInventory() async throws -> String {
+        guard isUnlocked else { throw PrivateVaultError.locked }
+        guard !isBusy, !LANTransferActivity.shared.isActive else {
+            throw TakopiVaultBackup.BackupError.vaultChanged
+        }
+        isBusy = true
+        defer { isBusy = false }
+        return try await Task.detached(priority: .utility) {
+            // Diagnostics are best-effort; never fail an inventory just
+            // because a tiny status log cannot be written on a full iPhone.
+            try? TakopiPCBridge.recordDiagnostic("Prueba: iniciando listado sin leer contenido")
+            var lastDiagnostic = Date.distantPast
+            let items = try TakopiVaultBackup.inventory(from: Self.vaultRootURL) { stage in
+                let now = Date()
+                if now.timeIntervalSince(lastDiagnostic) >= 2 {
+                    lastDiagnostic = now
+                    try? TakopiPCBridge.recordDiagnostic("Prueba de listado: " + stage)
+                }
+            }
+            let total = items.reduce(Int64(0)) { $0 + $1.size }
+            let result = "Listado completado: \(items.count) archivos, \(total / (1024 * 1024)) MB. No se leyó su contenido."
+            try? TakopiPCBridge.recordDiagnostic(result)
+            return result
+        }.value
+    }
+
+    /// Export ciphertext directly to the PC over TCP. No extra archive is created.
+    func exportEncryptedPCBackup(host: String, code: String,
+                                 progress: @escaping TakopiPCBridge.Progress) async throws {
+        guard isUnlocked else { throw PrivateVaultError.locked }
+        guard !isBusy, !LANTransferActivity.shared.isActive else {
+            throw TakopiVaultBackup.BackupError.vaultChanged
+        }
+        isBusy = true
+        defer { isBusy = false }
+        let expected = generation
+        try await Task.detached(priority: .utility) {
+            try await TakopiPCBridge.backup(
+                host: host, code: code, root: Self.vaultRootURL, progress: progress
+            )
+        }.value
+        guard generation == expected, isUnlocked else {
+            throw TakopiVaultBackup.BackupError.vaultChanged
+        }
+    }
+
+    /// Restore ciphertext to a sibling directory; authenticate password and
+    /// encrypted index BEFORE replacing the live Vault.
+    func importEncryptedPCBackup(host: String, code: String, password: String,
+                                 progress: @escaping TakopiPCBridge.Progress) async throws {
+        guard !password.isEmpty else { throw PrivateVaultError.wrongPassword }
+        guard !isBusy, !LANTransferActivity.shared.isActive else {
+            throw TakopiVaultBackup.BackupError.vaultChanged
+        }
+        isBusy = true
+        let previousGeneration = generation
+        let staged: URL
+        do {
+            staged = try await Task.detached(priority: .userInitiated) {
+                let stage = try await TakopiPCBridge.receiveRestore(
+                    host: host, code: code, liveVault: Self.vaultRootURL,
+                    progress: progress
+                )
+                do {
+                    try Self.authenticateEncryptedBackup(at: stage, password: password)
+                } catch {
+                    try? FileManager.default.removeItem(at: stage)
+                    throw error
+                }
+                return stage
+            }.value
+        } catch {
+            isBusy = false
+            throw error
+        }
+        try publishStagedEncryptedBackup(staged, previousGeneration: previousGeneration)
+    }
+
+    private func publishStagedEncryptedBackup(
+        _ staged: URL, previousGeneration: UInt64
+    ) throws {
+        guard generation == previousGeneration else {
+            try? FileManager.default.removeItem(at: staged)
+            isBusy = false
+            throw PrivateVaultError.locked
+        }
+
+        // Stop all open files, thumbnails, LAN and key material before swapping.
+        lock()
+        isBusy = true
+        let fm = FileManager.default
+        let root = Self.vaultRootURL
+        let rollback = root.deletingLastPathComponent().appendingPathComponent(
+            ".TakopiVault-rollback-" + UUID().uuidString, isDirectory: true
+        )
+        let hadRoot = fm.fileExists(atPath: root.path)
+        var movedExisting = false
+        do {
+            if hadRoot {
+                try fm.moveItem(at: root, to: rollback)
+                movedExisting = true
+            }
+            try fm.moveItem(at: staged, to: root)
+            try Self.applyProtection(to: root)
+            hasVault = true
+            entries = []
+            isUnlocked = false
+            errorMessage = nil
+            isBusy = false
+            // The old Face ID credentials belong to the old encryption salt.
+            // A restored vault must initially be unlocked with its own password.
+            NikaidoUnlockPreference.disableBiometric()
+            NikaidoUnlockPreference.method = .password
+            NikaidoSecFaceID.clearAll()
+            if movedExisting { try? fm.removeItem(at: rollback) }
+        } catch {
+            // Roll back even if the final folder was partially published.
+            if movedExisting {
+                if fm.fileExists(atPath: root.path) {
+                    try? fm.removeItem(at: root)
+                }
+                try? fm.moveItem(at: rollback, to: root)
+            }
+            if fm.fileExists(atPath: staged.path) {
+                try? fm.removeItem(at: staged)
+            }
+            hasVault = Self.hasExistingVaultArtifacts()
+            isBusy = false
+            throw error
+        }
+    }
+
+    /// Authenticate the imported config/index with the imported password.
+    /// This reuses the same verifier and index graph checks as normal unlock.
+    nonisolated private static func authenticateEncryptedBackup(
+        at stage: URL, password: String
+    ) throws {
+        let configData = try Data(contentsOf: stage.appendingPathComponent("vault.json"))
+        guard configData.count <= 1 * 1024 * 1024 else {
+            throw PrivateVaultError.metadataCorrupt
+        }
+        let config = try JSONDecoder().decode(PrivateVaultConfig.self, from: configData)
+        try NikaidoVaultMigration.validate(configVersion: config.version)
+        let candidateKey = try PrivateVaultCrypto.deriveKey(
+            password: password, salt: config.salt
+        )
+        let verifier = try PrivateVaultCrypto.openSmall(config.verifier, key: candidateKey)
+        guard verifier == Data("SolidSecPrivateVault-v1".utf8) else {
+            throw PrivateVaultError.wrongPassword
+        }
+        let indexURL = stage.appendingPathComponent("index.ssv")
+        let indexData = try Data(contentsOf: indexURL, options: [.mappedIfSafe])
+        guard indexData.count <= 128 * 1024 * 1024 else {
+            throw PrivateVaultError.indexTooLarge
+        }
+        let plaintext = try PrivateVaultCrypto.openSmall(indexData, key: candidateKey)
+        let restored = try JSONDecoder().decode([PrivateVaultEntry].self, from: plaintext)
+        try validateLoadedIndex(restored)
+        for entry in restored where entry.kind == .file {
+            guard let blob = entry.blobName,
+                  FileManager.default.fileExists(
+                    atPath: stage.appendingPathComponent("blobs/" + blob).path
+                  ) else { throw TakopiVaultBackup.BackupError.missingEncryptedFile }
+        }
     }
 
     func create(password: String) async {
@@ -935,7 +1164,39 @@ final class PrivateVaultSession: ObservableObject {
         let operationGeneration = generation
         let source = Self.blobsURL.appendingPathComponent(blobName)
 
-        let temporaryContainer = FileManager.default.temporaryDirectory
+        // Decrypted file export writes temporary plaintext AND Files may copy
+        // it again. Reject early instead of filling device storage.
+        let fileBytes = entry.originalSize
+        guard fileBytes >= 0 else { throw PrivateVaultError.notEnoughSpaceForExport }
+        let requiredCopies = fileBytes.multipliedReportingOverflow(by: 2)
+        let estimatedBytes = requiredCopies.partialValue.addingReportingOverflow(256 * 1024 * 1024)
+        guard !requiredCopies.overflow, !estimatedBytes.overflow
+        else { throw PrivateVaultError.notEnoughSpaceForExport }
+        let tempDirectory = FileManager.default.temporaryDirectory
+        let importantValues = try? tempDirectory.resourceValues(
+            forKeys: [.volumeAvailableCapacityForImportantUsageKey]
+        )
+        let normalValues = try? tempDirectory.resourceValues(
+            forKeys: [.volumeAvailableCapacityKey]
+        )
+        var available: Int64?
+        if let important = importantValues?.volumeAvailableCapacityForImportantUsage,
+           important >= 0 {
+            available = important
+        }
+        if let normal = normalValues?.volumeAvailableCapacity, normal >= 0 {
+            let normalBytes = Int64(normal)
+            if let previous = available {
+                available = min(previous, normalBytes)
+            } else {
+                available = normalBytes
+            }
+        }
+        guard let safeAvailable = available,
+              safeAvailable >= estimatedBytes.partialValue
+        else { throw PrivateVaultError.notEnoughSpaceForExport }
+
+        let temporaryContainer = tempDirectory
             .appendingPathComponent(
                 "NikaidoExplorerVault-\(UUID().uuidString)",
                 isDirectory: true
