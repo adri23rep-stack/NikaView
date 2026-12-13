@@ -14,6 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSDictionary<NSString *, id> *)deleteAtPath:(NSString *)path;
 + (NSDictionary<NSString *, id> *)renameAtPath:(NSString *)path toName:(NSString *)name;
 + (NSDictionary<NSString *, id> *)copyFromPath:(NSString *)src toPath:(NSString *)dst;
++ (NSDictionary<NSString *, id> *)moveFromPath:(NSString *)src toPath:(NSString *)dst;
 + (NSDictionary<NSString *, id> *)exportToTemporaryFromPath:(NSString *)src;
 + (void)setDedicatedAppGroup:(NSString *)group;
 + (NSString *)dedicatedAppGroup;
