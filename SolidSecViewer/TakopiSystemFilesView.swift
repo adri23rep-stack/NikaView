@@ -1,0 +1,402 @@
+import SwiftUI
+import UIKit
+
+// WQFiles-compatible filesystem workspace inside Takopi Explorer.
+// Files are never changed by browsing: every mutation needs an explicit action.
+struct TakopiSystemFilesView: View {
+    private struct Entry: Identifiable {
+        let path: String
+        let name: String
+        let isDirectory: Bool
+        let isSymbolicLink: Bool
+        var id: String { path }
+    }
+    private struct EditorTarget: Identifiable {
+        let path: String
+        var id: String { path }
+    }
+    private struct ShareTarget: Identifiable {
+        let url: URL
+        var id: String { url.absoluteString }
+    }
+
+    private let roots: [(name: String, path: String, icon: String)] = [
+        ("Aplicaciones", "/private/var/mobile/Containers", "square.grid.2x2"),
+        ("Almacenamiento", "/private/var/mobile/Media", "internaldrive"),
+        ("Biblioteca", "/private/var/mobile/Library", "books.vertical"),
+        ("iCloud", "/private/var/mobile/Library/Mobile Documents", "icloud"),
+        ("Datos del sistema", "/private/var/containers/Data/System", "gear"),
+        ("Grupos del sistema", "/private/var/containers/Shared/SystemGroup", "lock.shield")
+    ]
+
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage("Takopi.iOS27.dedicatedAppGroup") private var appGroup = ""
+    @State private var path = "/private/var/mobile/Containers"
+    @State private var entries: [Entry] = []
+    @State private var method = ""
+    @State private var notice: String?
+    @State private var backupNotice: String?
+    @State private var truncated = false
+    @State private var loading = false
+    @State private var operationRunning = false
+    @State private var selected: Entry?
+    @State private var editorTarget: EditorTarget?
+    @State private var editorText = ""
+    @State private var editorOriginalText = ""
+    @State private var showNewFolder = false
+    @State private var showRename = false
+    @State private var showCopy = false
+    @State private var showDelete = false
+    @State private var showSettings = false
+    @State private var inputName = ""
+    @State private var shareTarget: ShareTarget?
+
+    private func isBase(_ folder: String) -> Bool {
+        roots.contains { $0.path == folder }
+    }
+    private func pathWithinRoot(_ folder: String) -> Bool {
+        roots.contains { $0.path == folder || folder.hasPrefix($0.path + "/") }
+    }
+    private var parent: String {
+        (path as NSString).deletingLastPathComponent
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Ubicaciones") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(roots, id: \.path) { root in
+                                Button {
+                                    path = root.path
+                                } label: {
+                                    Label(root.name, systemImage: root.icon)
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 8)
+                                        .background(root.path == path
+                                            ? Color.accentColor.opacity(0.18)
+                                            : Color.secondary.opacity(0.10), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    Text(path)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.shield")
+                        Text(method.isEmpty ? "Comprobando acceso…" : "Acceso: " + method)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    if pathWithinRoot(parent) {
+                        Button {
+                            path = parent
+                        } label: {
+                            Label("Subir una carpeta", systemImage: "arrow.up.left")
+                        }
+                    }
+                }
+                if loading {
+                    ProgressView("Abriendo carpeta…")
+                }
+                if let notice {
+                    Section {
+                        Label(notice, systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                if let backupNotice {
+                    Section {
+                        Text(backupNotice)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                }
+                if truncated {
+                    Text("Mostrando las primeras 500 entradas.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Contenido") {
+                    ForEach(entries) { entry in
+                        Button {
+                            if entry.isSymbolicLink {
+                                notice = "No se siguen enlaces simbólicos."
+                            } else if entry.isDirectory {
+                                path = entry.path
+                            } else {
+                                openEditor(entry)
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: entry.isSymbolicLink ? "link"
+                                      : entry.isDirectory ? "folder.fill" : "doc.text")
+                                    .foregroundStyle(entry.isDirectory ? Color.accentColor : Color.secondary)
+                                Text(entry.name)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                Spacer()
+                                if entry.isDirectory {
+                                    Image(systemName: "chevron.right")
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            if !entry.isSymbolicLink {
+                                if !entry.isDirectory {
+                                    Button("Editar texto", systemImage: "pencil") { openEditor(entry) }
+                                }
+                                Button("Copiar", systemImage: "doc.on.doc") {
+                                    selected = entry
+                                    inputName = entry.path + ".copy"
+                                    showCopy = true
+                                }
+                                Button("Exportar", systemImage: "square.and.arrow.up") { export(entry) }
+                                Button("Renombrar", systemImage: "pencil.line") {
+                                    selected = entry
+                                    inputName = entry.name
+                                    showRename = true
+                                }
+                                Button("Eliminar", systemImage: "trash", role: .destructive) {
+                                    selected = entry
+                                    showDelete = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Archivos del iPhone")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cerrar") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        load()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .disabled(loading || operationRunning)
+                    Menu {
+                        Button("Nueva carpeta", systemImage: "folder.badge.plus") {
+                            inputName = ""
+                            showNewFolder = true
+                        }
+                        Button("Acceso avanzado", systemImage: "gearshape") {
+                            showSettings = true
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                }
+            }
+            .task(id: path) {
+                load()
+            }
+            .alert("Nueva carpeta", isPresented: $showNewFolder) {
+                TextField("Nombre", text: $inputName)
+                Button("Crear") {
+                    let target = (path as NSString).appendingPathComponent(inputName)
+                    mutate { TakopiSandboxBridge.createFolder(atPath: target) }
+                }
+                Button("Cancelar", role: .cancel) {}
+            } message: {
+                Text("Se creará únicamente si la ubicación admite escritura.")
+            }
+            .alert("Renombrar", isPresented: $showRename) {
+                TextField("Nuevo nombre", text: $inputName)
+                Button("Renombrar") {
+                    guard let item = selected else { return }
+                    mutate { TakopiSandboxBridge.rename(atPath: item.path, toName: inputName) }
+                }
+                Button("Cancelar", role: .cancel) {}
+            }
+            .alert("Copiar a una ruta", isPresented: $showCopy) {
+                TextField("Ruta completa", text: $inputName)
+                Button("Copiar") {
+                    guard let item = selected else { return }
+                    mutate { TakopiSandboxBridge.copy(fromPath: item.path, toPath: inputName) }
+                }
+                Button("Cancelar", role: .cancel) {}
+            } message: {
+                Text("El destino debe estar en una ubicación compatible. No se sobrescriben archivos.")
+            }
+            .confirmationDialog(
+                "¿Eliminar el elemento seleccionado?",
+                isPresented: $showDelete,
+                titleVisibility: .visible
+            ) {
+                Button("Eliminar y guardar respaldo", role: .destructive) {
+                    guard let item = selected else { return }
+                    mutate { TakopiSandboxBridge.delete(atPath: item.path) }
+                }
+                Button("Cancelar", role: .cancel) {}
+            } message: {
+                Text("Takopi primero intentará guardar una copia en sus documentos.")
+            }
+            .sheet(item: $editorTarget) { target in
+                editor(for: target)
+            }
+            .sheet(item: $shareTarget) { target in
+                TakopiSandboxShareSheet(url: target.url)
+            }
+            .sheet(isPresented: $showSettings) {
+                NavigationStack {
+                    Form {
+                        Section("worse_query") {
+                            TextField("group.com.example.takopi", text: $appGroup)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Text("Opcional. Solo introduce un App Group dedicado a Takopi que esté incluido en la firma real. Nunca uses el grupo de SideStore o LiveContainer: el método original modifica temporalmente su carpeta Caches.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Section("hotd0g") {
+                            Text("Se utiliza como alternativa cuando no hay un App Group compatible. En iOS 27 puede requerir un FileProvider válido y una firma correcta.")
+                                .font(.footnote)
+                        }
+                        Section {
+                            Text("Los archivos del sistema no se vuelven editables por instalar el motor: iOS todavía puede bloquearlos. Esta función es experimental.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .navigationTitle("Acceso avanzado")
+                    .toolbar {
+                        Button("Listo") {
+                            TakopiSandboxBridge.setDedicatedAppGroup(appGroup)
+                            showSettings = false
+                            load()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func load() {
+        let target = path
+        loading = true
+        notice = nil
+        entries = []
+        backupNotice = nil
+        method = ""
+        Task {
+            let data = await Task.detached(priority: .utility) {
+                TakopiSandboxBridge.list(atPath: target)
+            }.value
+            guard target == path else { return }
+            loading = false
+            if data["ok"] as? Bool == true {
+                entries = (data["items"] as? [[String: Any]] ?? []).compactMap { row in
+                    guard let name = row["name"] as? String, let path = row["path"] as? String else { return nil }
+                    return Entry(path: path, name: name,
+                                 isDirectory: row["isDirectory"] as? Bool ?? false,
+                                 isSymbolicLink: row["isSymbolicLink"] as? Bool ?? false)
+                }
+                method = data["method"] as? String ?? "disponible"
+                truncated = data["truncated"] as? Bool ?? false
+            } else {
+                notice = data["error"] as? String ?? "La ubicación no está disponible."
+                method = "bloqueado"
+            }
+        }
+    }
+
+    private func mutate(_ action: @escaping () -> [String: Any]) {
+        operationRunning = true
+        Task {
+            let response = await Task.detached(priority: .userInitiated) {
+                action()
+            }.value
+            operationRunning = false
+            if response["ok"] as? Bool == true {
+                if let backup = response["backup"] as? String {
+                    backupNotice = "Respaldo anterior: " + backup
+                }
+                load()
+            } else {
+                notice = response["error"] as? String ?? "No se pudo modificar el archivo."
+            }
+        }
+    }
+
+    private func openEditor(_ entry: Entry) {
+        let current = entry.path
+        Task {
+            let data = await Task.detached(priority: .userInitiated) {
+                TakopiSandboxBridge.readText(atPath: current)
+            }.value
+            if data["ok"] as? Bool == true {
+                editorText = data["text"] as? String ?? ""
+                editorOriginalText = editorText
+                editorTarget = EditorTarget(path: current)
+            } else {
+                notice = data["error"] as? String ?? "No se pudo leer el archivo."
+            }
+        }
+    }
+
+    private func editor(for target: EditorTarget) -> some View {
+        NavigationStack {
+            TextEditor(text: $editorText)
+                .font(.system(.body, design: .monospaced))
+                .padding(10)
+                .navigationTitle((target.path as NSString).lastPathComponent)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cerrar") {
+                            editorTarget = nil
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Guardar") {
+                            let text = editorText
+                            let destination = target.path
+                            editorTarget = nil
+                            mutate { TakopiSandboxBridge.writeText(text, toPath: destination) }
+                        }
+                        .disabled(editorText == editorOriginalText || operationRunning)
+                    }
+                }
+        }
+    }
+
+    private func export(_ item: Entry) {
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                TakopiSandboxBridge.exportToTemporary(fromPath: item.path)
+            }.value
+            if result["ok"] as? Bool == true, let value = result["path"] as? String {
+                shareTarget = ShareTarget(url: URL(fileURLWithPath: value))
+            } else {
+                notice = result["error"] as? String ?? "No se pudo exportar el elemento."
+            }
+        }
+    }
+}
+
+private struct TakopiSandboxShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
