@@ -67,7 +67,8 @@ struct TakopiSystemFilesView: View {
                 Section("Ubicaciones") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(roots, id: \.path) { root in
+                            ForEach(roots.indices, id: \.self) { index in
+                                let root = roots[index]
                                 Button {
                                     path = root.path
                                 } label: {
