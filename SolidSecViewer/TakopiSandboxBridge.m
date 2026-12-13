@@ -339,6 +339,30 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
     }
 }
 
++ (NSDictionary *)moveFromPath:(NSString *)rawSrc toPath:(NSString *)rawDst {
+    NSString *src = TPPath(rawSrc), *dst = TPPath(rawDst);
+    @synchronized(self) {
+        if (!TPCovers(src) || !TPCovers(dst) || !TPNoLinks(src) ||
+            [dst isEqualToString:src] || [dst hasPrefix:[src stringByAppendingString:@"/"]])
+            return TPErr(@"Rutas incompatibles para mover.");
+        NSArray *protected = @[@"/private/var/mobile/Containers", @"/private/var/mobile/Media",
+                               @"/private/var/mobile/Library", @"/private/var/containers/Data/System",
+                               @"/private/var/containers/Shared/SystemGroup"];
+        if ([protected containsObject:src])
+            return TPErr(@"No se permite mover una raíz del explorador.");
+        NSDictionary *srcGrant = [self grant:src];
+        if (![srcGrant[@"ok"] boolValue]) return srcGrant;
+        NSDictionary *dstGrant = [self grant:dst.stringByDeletingLastPathComponent];
+        if (![dstGrant[@"ok"] boolValue]) return dstGrant;
+        if ([NSFileManager.defaultManager fileExistsAtPath:dst])
+            return TPErr(@"El destino ya existe, no se sobrescribió.");
+        NSError *error = nil;
+        if (![NSFileManager.defaultManager moveItemAtPath:src toPath:dst error:&error])
+            return TPError(error);
+        return @{ @"ok": @YES, @"path": dst };
+    }
+}
+
 + (NSDictionary *)exportToTemporaryFromPath:(NSString *)raw {
     NSString *src = TPPath(raw);
     @synchronized(self) {
