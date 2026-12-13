@@ -7,6 +7,8 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSDictionary<NSString *, id> *)statusForPath:(NSString *)path;
 + (NSDictionary<NSString *, id> *)listAtPath:(NSString *)path;
 + (NSDictionary<NSString *, id> *)readTextAtPath:(NSString *)path;
++ (NSDictionary<NSString *, id> *)infoAtPath:(NSString *)path;
++ (NSDictionary<NSString *, id> *)readHexAtPath:(NSString *)path offsetText:(NSString *)offsetText;
 + (NSDictionary<NSString *, id> *)writeText:(NSString *)text toPath:(NSString *)path;
 + (NSDictionary<NSString *, id> *)createFolderAtPath:(NSString *)path;
 + (NSDictionary<NSString *, id> *)deleteAtPath:(NSString *)path;
