@@ -59,6 +59,11 @@ struct TakopiSystemFilesView: View {
     @State private var shareTarget: ShareTarget?
     @State private var infoTarget: EditorTarget?
     @State private var fileInfo: [(key: String, value: String)] = []
+    @State private var plistTarget: EditorTarget?
+    @State private var plistRows: [(key: String, type: String, value: String, depth: Int)] = []
+    @State private var plistFormat = ""
+    @State private var plistTruncated = false
+    @State private var plistNotice: String?
     @State private var hexTarget: EditorTarget?
     @State private var hexText = ""
     @State private var hexOffset = "0x0"
@@ -257,6 +262,11 @@ struct TakopiSystemFilesView: View {
                                     UIPasteboard.general.string = entry.path
                                 }
                                 if !entry.isDirectory {
+                                    if entry.name.lowercased().hasSuffix(".plist") {
+                                        Button("Ver propiedades", systemImage: "list.bullet.rectangle") {
+                                            showPlist(entry)
+                                        }
+                                    }
                                     Button("Ver hexadecimal", systemImage: "number") { showHex(entry) }
                                 }
                                 Button("Duplicar", systemImage: "plus.square.on.square") {
@@ -434,6 +444,9 @@ struct TakopiSystemFilesView: View {
                         Button("Cerrar") { infoTarget = nil }
                     }
                 }
+            }
+            .sheet(item: $plistTarget) { target in
+                plistSheet(target)
             }
             .sheet(item: $hexTarget) { target in
                 NavigationStack {
@@ -617,6 +630,84 @@ struct TakopiSystemFilesView: View {
                 ("Acceso", result["method"] as? String ?? "iOS")
             ]
             infoTarget = EditorTarget(path: target)
+        }
+    }
+
+    private func showPlist(_ entry: Entry) {
+        let target = entry.path
+        plistRows = []
+        plistNotice = nil
+        plistFormat = ""
+        plistTruncated = false
+        plistTarget = EditorTarget(path: target)
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                TakopiSandboxBridge.readPlist(atPath: target)
+            }.value
+            guard plistTarget?.path == target else { return }
+            if result["ok"] as? Bool == true {
+                plistFormat = result["format"] as? String ?? ""
+                plistTruncated = result["truncated"] as? Bool ?? false
+                let rows = result["rows"] as? [[String: Any]] ?? []
+                plistRows = rows.map { row in
+                    (key: row["name"] as? String ?? "",
+                     type: row["type"] as? String ?? "",
+                     value: row["description"] as? String ?? "",
+                     depth: min((row["depth"] as? NSNumber)?.intValue ?? 0, 10))
+                }
+            } else {
+                plistNotice = result["error"] as? String ?? "No se pudo leer el archivo plist."
+            }
+        }
+    }
+
+    private func plistSheet(_ target: EditorTarget) -> some View {
+        NavigationStack {
+            List {
+                if let plistNotice {
+                    Label(plistNotice, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                }
+                if !plistFormat.isEmpty {
+                    Section {
+                        LabeledContent("Formato", value: plistFormat)
+                        Text("Vista de solo lectura. No cambia el archivo.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Section("Claves y valores") {
+                    ForEach(plistRows.indices, id: \.self) { index in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(plistRows[index].key)
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Text(plistRows[index].type)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !plistRows[index].value.isEmpty {
+                                Text(plistRows[index].value)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(.leading, CGFloat(plistRows[index].depth) * 12)
+                    }
+                    if plistTruncated {
+                        Text("Se muestran como máximo 400 elementos.")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            .navigationTitle((target.path as NSString).lastPathComponent)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                Button("Cerrar") { plistTarget = nil }
+            }
         }
     }
 
