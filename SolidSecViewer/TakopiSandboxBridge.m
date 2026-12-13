@@ -4,6 +4,9 @@
 #import "TakopiSandboxBridge.h"
 #import "worse_query.h"
 #import "Hotd0gShim.h"
+#import "WQHexViewerHelpers.h"
+#import <fcntl.h>
+#import <limits.h>
 #import <sys/stat.h>
 #import <unistd.h>
 #import <errno.h>
@@ -135,13 +138,18 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
         }];
         for (NSURL *url in ordered) {
             if (items.count >= 500) break;
-            NSNumber *directory = nil, *symbolic = nil;
+            NSNumber *directory = nil, *symbolic = nil, *fileSize = nil;
+            NSDate *modified = nil;
             [url getResourceValue:&directory forKey:NSURLIsDirectoryKey error:nil];
             [url getResourceValue:&symbolic forKey:NSURLIsSymbolicLinkKey error:nil];
+            [url getResourceValue:&fileSize forKey:NSURLFileSizeKey error:nil];
+            [url getResourceValue:&modified forKey:NSURLContentModificationDateKey error:nil];
             [items addObject:@{ @"name": url.lastPathComponent,
                                 @"path": url.path,
                                 @"isDirectory": directory ?: @NO,
-                                @"isSymbolicLink": symbolic ?: @NO }];
+                                @"isSymbolicLink": symbolic ?: @NO,
+                                @"size": fileSize ?: @0,
+                                @"modified": modified ? @([modified timeIntervalSince1970]) : @0 }];
         }
         return @{ @"ok": @YES, @"items": items, @"truncated": @(urls.count > 500),
                   @"path": path, @"method": g[@"method"] ?: @"iOS" };
@@ -157,13 +165,80 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
         NSError *error = nil;
         NSDictionary *attr = [NSFileManager.defaultManager attributesOfItemAtPath:path error:&error];
         if (!attr) return TPError(error);
-        if ([attr fileSize] > 1024 * 1024)
+        if ([attr[NSFileSize] unsignedLongLongValue] > 1024 * 1024)
             return TPErr(@"El editor de texto está limitado a archivos de 1 MB. Usa la opción de copia para archivos grandes.");
         NSData *data = [NSData dataWithContentsOfFile:path options:0 error:&error];
         if (!data) return TPError(error);
         NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
         if (!text) return TPErr(@"Archivo binario; no se puede editar como UTF-8.");
         return @{ @"ok": @YES, @"text": text, @"method": g[@"method"] ?: @"iOS" };
+    }
+}
+
+
++ (NSDictionary *)infoAtPath:(NSString *)raw {
+    NSString *path = TPPath(raw);
+    @synchronized(self) {
+        NSDictionary *grant = [self grant:path];
+        if (![grant[@"ok"] boolValue]) return grant;
+        struct stat st;
+        if (lstat(path.fileSystemRepresentation, &st) != 0)
+            return TPErr([NSString stringWithFormat:@"No se puede leer información (%d).", errno]);
+        return @{ @"ok": @YES, @"name": path.lastPathComponent,
+                  @"path": path, @"size": @((unsigned long long)st.st_size),
+                  @"directory": @(S_ISDIR(st.st_mode)), @"symlink": @(S_ISLNK(st.st_mode)),
+                  @"owner": @(st.st_uid), @"group": @(st.st_gid),
+                  @"permissions": [NSString stringWithFormat:@"%03o", st.st_mode & 0777],
+                  @"inode": @((unsigned long long)st.st_ino),
+                  @"modified": @((double)st.st_mtimespec.tv_sec),
+                  @"created": @((double)st.st_birthtimespec.tv_sec),
+                  @"canWrite": @(TPWriteable(path)),
+                  @"method": grant[@"method"] ?: @"iOS" };
+    }
+}
+
++ (NSDictionary *)readHexAtPath:(NSString *)raw offsetText:(NSString *)offsetText {
+    NSString *path = TPPath(raw);
+    @synchronized(self) {
+        if (!TPNoLinks(path)) return TPErr(@"No se siguen enlaces simbólicos.");
+        NSDictionary *grant = [self grant:path];
+        if (![grant[@"ok"] boolValue]) return grant;
+        unsigned long long offset = 0;
+        if (!WQHexParseOffset(offsetText, &offset) || offset > LLONG_MAX)
+            return TPErr(@"Offset inválido: usa un número decimal o 0x hexadecimal.");
+        int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return TPErr([NSString stringWithFormat:@"No se puede abrir archivo (%d).", errno]);
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            return TPErr(@"El visor hexadecimal solo acepta archivos normales.");
+        }
+        if (offset > (unsigned long long)st.st_size) {
+            close(fd);
+            return TPErr(@"El offset supera el tamaño del archivo.");
+        }
+        uint8_t bytes[256] = {0};
+        ssize_t count = pread(fd, bytes, sizeof(bytes), (off_t)offset);
+        close(fd);
+        if (count < 0) return TPErr([NSString stringWithFormat:@"Error leyendo el archivo (%d).", errno]);
+        NSMutableString *result = [NSMutableString new];
+        for (ssize_t i = 0; i < count; i += 16) {
+            [result appendFormat:@"%08llX  ", offset + (unsigned long long)i];
+            for (ssize_t j = 0; j < 16; j++) {
+                if (i + j < count) [result appendFormat:@"%02X ", bytes[i+j]];
+                else [result appendString:@"   "];
+            }
+            [result appendString:@" |"];
+            for (ssize_t j = 0; j < 16 && i+j < count; j++) {
+                uint8_t byte = bytes[i+j];
+                [result appendFormat:@"%c", (byte >= 32 && byte < 127) ? byte : '.'];
+            }
+            [result appendString:@"|\\n"];
+        }
+        return @{ @"ok": @YES, @"text": result,
+                  @"size": @((unsigned long long)st.st_size),
+                  @"offset": @(offset), @"read": @(count),
+                  @"method": grant[@"method"] ?: @"iOS" };
     }
 }
 
