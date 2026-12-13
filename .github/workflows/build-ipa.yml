@@ -15,6 +15,7 @@ on:
     branches:
       - main
       - master
+      - experiment/ios27-sandbox-probe
     paths:
       - "SolidSecViewer/**"
       - "SolidSecViewer.xcodeproj/**"
