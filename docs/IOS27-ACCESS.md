@@ -38,6 +38,8 @@ inspiradas en WQ Files, integradas en la interfaz nativa de Takopi:
   El parser `WQHexParseOffset` procede de `kolbicz/WQFiles/WQHexViewerHelpers.h` (GPL-3.0).
 - Copiar, duplicar y mover sin sobrescribir elementos existentes; navegar a una ruta
   admitida. Se conserva el editor de texto, el historial de respaldos y la exportación.
+- **Importar archivos** con el selector de iOS, manteniendo el acceso temporal al
+  documento seleccionado y rechazando destinos que ya existen.
 - Créditos discretos bajo **Acceso avanzado → Créditos y licencias**.
 
 El visor hexadecimal es de solo lectura; **no** se han portado aún el editor de plists,
