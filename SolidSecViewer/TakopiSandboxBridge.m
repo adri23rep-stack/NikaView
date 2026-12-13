@@ -339,6 +339,25 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
     }
 }
 
++ (NSDictionary *)copyImportedFileFromURL:(NSURL *)sourceURL toPath:(NSString *)rawDst {
+    NSString *dst = TPPath(rawDst);
+    @synchronized(self) {
+        if (!sourceURL.isFileURL || !TPCovers(dst) || !TPNoLinks(dst))
+            return TPErr(@"Archivo o ruta de destino no admitidos.");
+        NSString *parent = dst.stringByDeletingLastPathComponent;
+        if (!TPNoLinks(parent)) return TPErr(@"El destino incluye un enlace simbólico.");
+        NSDictionary *grant = [self grant:parent];
+        if (![grant[@"ok"] boolValue]) return grant;
+        if ([NSFileManager.defaultManager fileExistsAtPath:dst])
+            return TPErr(@"El archivo ya existe. No se sobrescribió.");
+        NSError *error = nil;
+        BOOL copied = [NSFileManager.defaultManager copyItemAtURL:sourceURL
+                                toURL:[NSURL fileURLWithPath:dst] error:&error];
+        if (!copied) return TPError(error);
+        return @{ @"ok": @YES, @"path": dst };
+    }
+}
+
 + (NSDictionary *)moveFromPath:(NSString *)rawSrc toPath:(NSString *)rawDst {
     NSString *src = TPPath(rawSrc), *dst = TPPath(rawDst);
     @synchronized(self) {
