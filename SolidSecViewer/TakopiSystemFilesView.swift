@@ -363,6 +363,83 @@ struct TakopiSystemFilesView: View {
             .sheet(item: $shareTarget) { target in
                 TakopiSandboxShareSheet(url: target.url)
             }
+            .sheet(item: $infoTarget) { target in
+                NavigationStack {
+                    List {
+                        ForEach(fileInfo.indices, id: \.self) { index in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(fileInfo[index].key)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(fileInfo[index].value)
+                                    .font(.subheadline)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                    .navigationTitle((target.path as NSString).lastPathComponent)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        Button("Cerrar") { infoTarget = nil }
+                    }
+                }
+            }
+            .sheet(item: $hexTarget) { target in
+                NavigationStack {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 8) {
+                            TextField("Posición: 0x0", text: $hexOffset)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(.callout, design: .monospaced))
+                            Button("Ir") { loadHex(target.path) }
+                        }
+                        HStack {
+                            Button {
+                                let previous = hexPosition >= 256 ? hexPosition - 256 : 0
+                                hexOffset = "0x" + String(previous, radix: 16)
+                                loadHex(target.path)
+                            } label: {
+                                Label("Anterior", systemImage: "chevron.left")
+                            }
+                            .disabled(hexPosition == 0)
+                            Spacer()
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(hexSize), countStyle: .file))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                let next = hexPosition + 256
+                                hexOffset = "0x" + String(next, radix: 16)
+                                loadHex(target.path)
+                            } label: {
+                                Label("Siguiente", systemImage: "chevron.right")
+                            }
+                            .disabled(hexPosition >= hexSize || hexSize - hexPosition <= 256)
+                        }
+                        .font(.caption)
+                        if let hexNotice {
+                            Text(hexNotice)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                        ScrollView([.horizontal, .vertical]) {
+                            Text(hexText.isEmpty ? "Sin datos" : hexText)
+                                .font(.system(size: 11, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(8)
+                        }
+                    }
+                    .padding(16)
+                    .navigationTitle("Hexadecimal")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        Button("Cerrar") { hexTarget = nil }
+                    }
+                }
+            }
             .sheet(isPresented: $showSettings) {
                 NavigationStack {
                     Form {
@@ -383,6 +460,20 @@ struct TakopiSystemFilesView: View {
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
+                        Section {
+                            DisclosureGroup("Créditos y licencias") {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text("Herramientas de exploración inspiradas en WQ Files, con código portátil reutilizado bajo GPL-3.0.")
+                                    Link("WQ Files · kolbicz", destination: URL(string: "https://github.com/kolbicz/WQFiles")!)
+                                    Link("worse_query · Taj C", destination: URL(string: "https://github.com/forcequitOS/worse_query")!)
+                                    Link("hotd0g · Simon Münch", destination: URL(string: "https://github.com/lostfnm/hotd0g")!)
+                                    Text("El código y los avisos legales completos están en COPYING.GPL-3.0 y docs/TAKOPI_SANDBOX_GPL.md.")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .font(.footnote)
+                                .padding(.vertical, 4)
+                            }
+                        }
                     }
                     .navigationTitle("Acceso avanzado")
                     .toolbar {
@@ -393,6 +484,64 @@ struct TakopiSystemFilesView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private func showInfo(_ entry: Entry) {
+        let target = entry.path
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                TakopiSandboxBridge.info(atPath: target)
+            }.value
+            guard result["ok"] as? Bool == true else {
+                notice = result["error"] as? String ?? "No se pudo leer información."
+                return
+            }
+            let bytes = (result["size"] as? NSNumber)?.int64Value ?? 0
+            let created = (result["created"] as? NSNumber)?.doubleValue ?? 0
+            let modified = (result["modified"] as? NSNumber)?.doubleValue ?? 0
+            fileInfo = [
+                ("Ruta", target),
+                ("Tipo", (result["directory"] as? Bool == true) ? "Carpeta" : "Archivo"),
+                ("Tamaño", ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)),
+                ("Permisos", result["permissions"] as? String ?? "—"),
+                ("Propietario", String((result["owner"] as? NSNumber)?.intValue ?? 0)),
+                ("Grupo", String((result["group"] as? NSNumber)?.intValue ?? 0)),
+                ("Inodo", String((result["inode"] as? NSNumber)?.uint64Value ?? 0)),
+                ("Creado", created > 0 ? Date(timeIntervalSince1970: created).formatted(date: .abbreviated, time: .shortened) : "—"),
+                ("Modificado", modified > 0 ? Date(timeIntervalSince1970: modified).formatted(date: .abbreviated, time: .shortened) : "—"),
+                ("Escritura", (result["canWrite"] as? Bool == true) ? "Permitida" : "No disponible"),
+                ("Acceso", result["method"] as? String ?? "iOS")
+            ]
+            infoTarget = EditorTarget(path: target)
+        }
+    }
+
+    private func showHex(_ entry: Entry) {
+        hexText = ""
+        hexNotice = nil
+        hexPosition = 0
+        hexSize = 0
+        hexOffset = "0x0"
+        hexTarget = EditorTarget(path: entry.path)
+        loadHex(entry.path)
+    }
+
+    private func loadHex(_ target: String) {
+        let offset = hexOffset
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                TakopiSandboxBridge.readHex(atPath: target, offsetText: offset)
+            }.value
+            guard hexTarget?.path == target else { return }
+            if result["ok"] as? Bool == true {
+                hexNotice = nil
+                hexText = result["text"] as? String ?? ""
+                hexPosition = (result["offset"] as? NSNumber)?.uint64Value ?? 0
+                hexSize = (result["size"] as? NSNumber)?.uint64Value ?? 0
+            } else {
+                hexNotice = result["error"] as? String ?? "No se pudo leer el archivo."
             }
         }
     }
