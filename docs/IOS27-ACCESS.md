@@ -36,6 +36,9 @@ inspiradas en WQ Files, integradas en la interfaz nativa de Takopi:
 - **Información** de archivo o carpeta: tamaño, fechas, propietario, grupo, permisos e inodo.
 - Vista hexadecimal **de solo lectura**, en páginas de 256 bytes, con offset decimal o hexadecimal.
   El parser `WQHexParseOffset` procede de `kolbicz/WQFiles/WQHexViewerHelpers.h` (GPL-3.0).
+- Inspector de `.plist` **solo lectura**, compatible con plist binario y XML:
+  muestra claves, tipos y valores con límites de 2 MB y 400 filas.
+  Todavía no edita ni vuelve a guardar archivos plist.
 - Copiar, duplicar y mover sin sobrescribir elementos existentes; navegar a una ruta
   admitida. Se conserva el editor de texto, el historial de respaldos y la exportación.
 - **Importar archivos** con el selector de iOS, manteniendo el acceso temporal al
@@ -45,6 +48,10 @@ inspiradas en WQ Files, integradas en la interfaz nativa de Takopi:
 El visor hexadecimal es de solo lectura; **no** se han portado aún el editor de plists,
 el editor SQL, el gestor completo de apps, el limpiador de caché, el servidor Wi-Fi ni
 los archivos ZIP de WQ Files. Tampoco se ha verificado el acceso real en iOS 27.
+Las escrituras rechazan los enlaces simbólicos encontrados dentro de la ruta,
+impiden borrar/mover/renombrar las carpetas raíz y no sobrescriben archivos al
+copiar, importar o mover. Se requieren pruebas de estas protecciones en iOS.
+
 No interpretar las nuevas opciones como permisos adicionales; todos los archivos
 pasan por los controles de acceso ya existentes en Takopi.
 
