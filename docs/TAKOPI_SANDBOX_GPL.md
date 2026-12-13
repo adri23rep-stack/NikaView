@@ -6,12 +6,14 @@ This branch combines the original **GPL-3.0-or-later** source code from:
 
 - `forcequitOS/worse_query` (`worse_query.m` and `.h`) — Copyright (C) 2026 Taj C.
 - `lostfnm/hotd0g` (`Hotd0gShim.m` and `.h`) — Copyright (C) 2026 Simon Münch.
+- `kolbicz/WQFiles` (`WQHexViewerHelpers.h`) — WQ Files, GPL-3.0. Imported verbatim as a portable, bounded hex offset parser; the browser's search, sorting, favorites, recents and metadata UI are separate Takopi implementations inspired by WQ Files.
 
 Sources:
 https://github.com/forcequitOS/worse_query
 https://github.com/lostfnm/hotd0g
+https://github.com/kolbicz/WQFiles
 
-All four imported files preserve the original copyright and GPL notices. The
+The original exploit files preserve their copyright and GPL notices. The `WQHexViewerHelpers.h` header is copied from the GPL-3.0 WQ Files repository, with its original source comments intact. The WQ Files attribution appears in Takopi under **Archivos del iPhone → Acceso avanzado → Créditos y licencias**. The
 Takopi integration bridge, UI, and build configuration for this experiment are
 not represented as MIT-only. **Distribution of the combined executable
 requires compliance with GPL-3.0-or-later**, making its corresponding source
