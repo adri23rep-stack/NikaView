@@ -68,7 +68,7 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
     NSString *path = TPPath(raw);
     if (!TPCovers(path)) return TPErr(@"La ruta está fuera del alcance publicado de estos métodos.");
     if (!TPNoLinks(path)) return TPErr(@"Por seguridad no seguimos enlaces simbólicos.");
-    if (TPListable(path) || (TPReadable(path) && ![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:NULL]))
+    if (TPListable(path) || TPReadable(path))
         return @{ @"ok": @YES, @"method": @"iOS" };
 
     // The original worse_query PoC temporarily replaces Library/Caches in its
