@@ -1,25 +1,38 @@
-# Takopi Explorer — Acceso a archivos en iOS 27 (rama experimental)
+# Takopi Explorer · iOS 27 sandbox filesystem
 
-## Implementación actual
-- Inicio → **Almacenamiento local**: abre Takopi Files directamente; si existe una carpeta local autorizada anteriormente, la abre con un toque.
-- Inicio → **iCloud**: reutiliza una carpeta de iCloud Drive previamente autorizada. La primera vez (o si iOS revocó el permiso), se usa el selector del sistema. Los permisos persistentes siguen gestionados por `SecurityScopedFolderStore`.
-- Presionar una tarjeta prolongadamente permite agregar otra carpeta.
-- **Explorar rutas del sistema**: vista independiente de **solo lectura** con indicador explícito de error si no se puede enumerar un directorio. Omite symlinks, limita cada listado a 500 elementos y no ofrece escritura, borrado ni exportación.
-- No se modifica la bóveda, ni se inicia SSH, WebDAV o servicios en segundo plano.
+## Rama experimental actual
+En esta rama Takopi incluye los fuentes originales de `worse_query` y
+`hotd0g` (ambos GPL-3.0-or-later), más el puente
+`SolidSecViewer/TakopiSandboxBridge.m` y la interfaz
+`TakopiSystemFilesView.swift`, accesible desde Inicio → Explorar archivos
+del sistema.
 
-## Límites confirmados
-Este cambio **NO** porta los exploits de WQFiles y **NO** garantiza lectura sin permisos de carpetas fuera del sandbox. Un bookmark válido previamente concedido evita repetir el selector; no crea permisos nuevos. En iCloud Drive, archivos exclusivamente en la nube pueden necesitar descarga/autorización por iOS.
+La interfaz intenta permitir explorar, leer y editar texto, copiar, renombrar,
+crear carpetas, exportar y eliminar archivos; los cambios de contenido y
+eliminaciones hacen un respaldo en Documents/TakopiSystemBackups antes de
+escribir/borrar. Las operaciones se inician desde la interfaz. No hay servicios
+SSH ni WebDAV automáticos.
 
-Referencias de la fuente proporcionada por el usuario: `WQFiles-0.9.70.zip`.
-WQFiles documenta que `worse_query` requiere un App Group válido en las versiones compatibles de iOS y `hotd0g` usa un carrier FileProvider en iOS 27; tampoco permite abrir arbitrariamente los paquetes `.app`. Sus implementaciones son GPL-3.0-or-later. No se ha importado ese código en Takopi (MIT).
+**Esto es una integración de código fuente, NO una prueba de funcionamiento
+del escape en un dispositivo real.** El alcance definitivo depende de iOS,
+la firma y los permisos del usuario mobile. El acceso a archivos de root,
+Keychain y otras rutas sigue restringido.
 
-## Pruebas recomendadas en iPhone
-1. En una instalación nueva, abrir Almacenamiento local: debe entrar a Takopi Files sin mostrar el selector.
-2. En iCloud, seleccionar una carpeta y cerrar/reabrir la aplicación; el siguiente toque debe abrir la carpeta guardada, sin volver a pedir permiso mientras el bookmark siga vigente.
-3. Mantener presionada la tarjeta iCloud: debe permitir agregar una segunda carpeta.
-4. Abrir Explorar rutas del sistema. Una ruta denegada debe indicar «Sin acceso», no aparecer engañosamente vacía.
-5. Comprobar que la nueva vista no ofrece edición, eliminación, copia ni controles de permisos.
-6. Verificar que Takopi Vault y PC Bridge mantienen su comportamiento.
+## Cómo se elige el método
+- `worse_query`: solo si hay un App Group **dedicado a Takopi** que la firma
+  instalada autoriza. Nunca utilizar el App Group de SideStore/LiveContainer:
+  el PoC original altera temporalmente Library/Caches de ese grupo.
+- `hotd0g`: alternativa para los directorios de Containers, Media y Library
+  que cubre el PoC; en iOS 27 puede requerir un FileProvider carrier válido.
+- Si se niega el acceso, mostrar un error explícito, no una carpeta vacía.
 
-## Pendiente antes de integrar métodos externos
-Auditar la implementación y los binarios; resolver obligaciones de licencia GPL respecto a Takopi MIT; verificar entitlements y firma real; limitar cualquier acceso avanzado a acciones iniciadas por el usuario; probar en un dispositivo secundario antes de distribuir. No declarar «sandbox escape funcional» sin una prueba real en el iPhone.
+## Pendiente para darlo por listo
+1. Compilar el proyecto iOS y corregir warnings/errores.
+2. Probar en un dispositivo secundario con la firma real.
+3. Verificar ambos métodos por separado, lectura y escritura en un archivo de
+   prueba creado para ello.
+4. Comprobar qué rutas y permisos tiene LiveContainer, sin asumir que el guest
+   hereda entitlements del host.
+5. Revisar la licencia GPL del ejecutable combinado antes de cualquier release.
+
+Consulta `docs/TAKOPI_SANDBOX_GPL.md`. No se ha liberado una release.
