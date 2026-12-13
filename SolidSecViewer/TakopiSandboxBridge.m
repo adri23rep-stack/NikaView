@@ -233,7 +233,7 @@ static NSString *const TPGroupKey = @"Takopi.iOS27.dedicatedAppGroup";
                 uint8_t byte = bytes[i+j];
                 [result appendFormat:@"%c", (byte >= 32 && byte < 127) ? byte : '.'];
             }
-            [result appendString:@"|\\n"];
+            [result appendString:@"|\n"];
         }
         return @{ @"ok": @YES, @"text": result,
                   @"size": @((unsigned long long)st.st_size),
