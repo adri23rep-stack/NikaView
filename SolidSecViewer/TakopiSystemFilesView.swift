@@ -48,6 +48,9 @@ struct TakopiSystemFilesView: View {
     @State private var showNewFolder = false
     @State private var showRename = false
     @State private var showCopy = false
+    @State private var showMove = false
+    @State private var showGoToPath = false
+    @State private var targetPath = ""
     @State private var showDelete = false
     @State private var showSettings = false
     @State private var inputName = ""
@@ -187,7 +190,7 @@ struct TakopiSystemFilesView: View {
                     Section("Favoritos") {
                         ForEach(Array(favorites.prefix(5)), id: \.self) { favorite in
                             Button {
-                                path = favorite
+                                openSavedPath(favorite)
                             } label: {
                                 Label((favorite as NSString).lastPathComponent, systemImage: "star.fill")
                                     .lineLimit(1)
@@ -199,7 +202,7 @@ struct TakopiSystemFilesView: View {
                     Section("Recientes") {
                         ForEach(Array(recents.prefix(4)), id: \.self) { recent in
                             Button {
-                                path = recent
+                                openSavedPath(recent)
                             } label: {
                                 Label((recent as NSString).lastPathComponent, systemImage: "clock")
                                     .lineLimit(1)
@@ -263,6 +266,11 @@ struct TakopiSystemFilesView: View {
                                     inputName = entry.path + ".copy"
                                     showCopy = true
                                 }
+                                Button("Mover", systemImage: "folder") {
+                                    selected = entry
+                                    inputName = entry.path
+                                    showMove = true
+                                }
                                 Button("Exportar", systemImage: "square.and.arrow.up") { export(entry) }
                                 Button("Renombrar", systemImage: "pencil.line") {
                                     selected = entry
@@ -298,6 +306,10 @@ struct TakopiSystemFilesView: View {
                             Button("Mayor tamaño", systemImage: sortBy == 2 ? "checkmark" : "arrow.down") { sortBy = 2 }
                         }
                         Button("Favorito actual", systemImage: "star") { toggleFavorite(path) }
+                        Button("Ir a una ruta", systemImage: "arrow.turn.down.right") {
+                            targetPath = path
+                            showGoToPath = true
+                        }
                         Button("Nueva carpeta", systemImage: "folder.badge.plus") {
                             inputName = ""
                             showNewFolder = true
@@ -326,6 +338,19 @@ struct TakopiSystemFilesView: View {
             } message: {
                 Text("Se creará únicamente si la ubicación admite escritura.")
             }
+            .alert("Ir a una ruta", isPresented: $showGoToPath) {
+                TextField("/private/var/mobile/...", text: $targetPath)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Abrir") {
+                    let destination = (targetPath as NSString).standardizingPath
+                    if pathWithinRoot(destination) { path = destination }
+                    else { notice = "La ruta está fuera de las ubicaciones admitidas." }
+                }
+                Button("Cancelar", role: .cancel) {}
+            } message: {
+                Text("Solo se admiten carpetas dentro de las ubicaciones compatibles.")
+            }
             .alert("Renombrar", isPresented: $showRename) {
                 TextField("Nuevo nombre", text: $inputName)
                 Button("Renombrar") {
@@ -343,6 +368,18 @@ struct TakopiSystemFilesView: View {
                 Button("Cancelar", role: .cancel) {}
             } message: {
                 Text("El destino debe estar en una ubicación compatible. No se sobrescriben archivos.")
+            }
+            .alert("Mover a una ruta", isPresented: $showMove) {
+                TextField("Ruta completa del destino", text: $inputName)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Mover") {
+                    guard let item = selected else { return }
+                    mutate { TakopiSandboxBridge.move(fromPath: item.path, toPath: inputName) }
+                }
+                Button("Cancelar", role: .cancel) {}
+            } message: {
+                Text("No reemplaza archivos existentes. Mover datos usados por otra app puede impedir que funcione.")
             }
             .confirmationDialog(
                 "¿Eliminar el elemento seleccionado?",
@@ -484,6 +521,27 @@ struct TakopiSystemFilesView: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private func openSavedPath(_ savedPath: String) {
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                TakopiSandboxBridge.info(atPath: savedPath)
+            }.value
+            if result["ok"] as? Bool == true {
+                if result["directory"] as? Bool == true {
+                    path = savedPath
+                } else {
+                    let file = Entry(path: savedPath,
+                                     name: (savedPath as NSString).lastPathComponent,
+                                     isDirectory: false, isSymbolicLink: false,
+                                     size: 0, modified: 0)
+                    openEditor(file)
+                }
+            } else {
+                notice = result["error"] as? String ?? "El elemento ya no está disponible."
             }
         }
     }
